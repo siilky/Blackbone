@@ -271,14 +271,17 @@ NTSTATUS RemoteExec::ExecInAnyThread( PVOID pCode, size_t size, uint64_t& callRe
 /// </summary>
 /// <param name="pCode">Entry point</param>
 /// <param name="arg">Thread function argument</param>
-/// <returns>Thread creation status; thread exit code as the result</returns>
+/// <returns>Thread creation or wait status; thread exit code as the result</returns>
 call_result_t<DWORD> RemoteExec::ExecDirect( ptr_t pCode, ptr_t arg )
 {
     auto thread = _threads.CreateNew( pCode, arg/*, HideFromDebug*/ );
     if (!thread)
         return call_result_t<DWORD>( thread.status );
 
-    (*thread)->Join();
+    // A handle without SYNCHRONIZE fails the wait at once; the exit code would then read STILL_ACTIVE
+    if (!(*thread)->Join())
+        return call_result_t<DWORD>( LastNtStatus() );
+
     return (*thread)->ExitCode();
 }
 

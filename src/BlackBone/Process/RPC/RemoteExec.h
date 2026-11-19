@@ -84,7 +84,7 @@ public:
     /// </summary>
     /// <param name="pCode">Entry point</param>
     /// <param name="arg">Thread function argument</param>
-    /// <returns>Thread creation status; thread exit code as the result</returns>
+    /// <returns>Thread creation or wait status; thread exit code as the result</returns>
     BLACKBONE_API call_result_t<DWORD> ExecDirect( ptr_t pCode, ptr_t arg );
 
     /// <summary>

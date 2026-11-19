@@ -18,12 +18,6 @@
 - **Action**: add a minimal .NET Framework fixture, reproduce the affected public call paths, and correct the receiver, nested call frame and target-dependent code generation. Preserve the separation between host NTSTATUS, CLR HRESULT and the managed return value. Reject any unsupported host/target combination explicitly before emitting or executing incompatible code.
 - **Done when**: tests exercise x86 and x64 targets from both host architectures and verify the managed return value (including nonzero values), the original HRESULT from failing CLR steps through interface cleanup, and safe interface release. Every supported combination passes; unsupported combinations are documented and return an explicit failure status.
 
-## Report a failed wait in `RemoteExec::ExecDirect`
-
-- **Problem**: `ExecDirect` joins the thread that `ProcessThreads::CreateNew` returns and ignores the result of `Thread::Join`. `CreateNew` retries a refused `THREAD_ALL_ACCESS` creation with `THREAD_QUERY_LIMITED_INFORMATION` and, without the driver, returns that handle unpromoted; it lacks `SYNCHRONIZE`, so `WaitForSingleObject` fails at once and `ExecDirect` reports the still-running thread's `STILL_ACTIVE` as a successful exit code. On Windows 11 build 26300, non-elevated, creating a thread in an ordinary target never refuses the full access, so the path was not reached there; other builds and protected targets are unverified.
-- **Action**: return a failure status from `ExecDirect` when the join fails instead of reading the exit code.
-- **Done when**: a failed join makes `ExecDirect` return a failure status with no value; the branch is covered by a test if a driver-free way to obtain the limited handle exists, otherwise its reachability is recorded with the change.
-
 ## Report missing RPC environments in `NtLdr` and `MExcept`
 
 - **Problem**: of the eight `RemoteExec::ExecInWorkerThread` calls in `NtLdr` and `MExcept`, five discard the status:
