@@ -34,7 +34,7 @@ Copy-Item build/compdb/compile_commands.json .
 
 ## Coding Style & Naming Conventions
 
-Match surrounding code: four-space indentation, braces on separate lines, and spaced C++ arguments such as `Attach( pid )`. The library uses C++17, namespace `blackbone`, PascalCase types, and underscore-prefixed private members. Preserve local method naming. Keep English comments focused on non-obvious invariants. No repository formatter or linter configuration is present; avoid unrelated reformatting.
+Match surrounding code: four-space indentation, braces on separate lines, and spaced C++ arguments such as `Attach( pid )`. The library uses C++20, namespace `blackbone`, PascalCase types, and underscore-prefixed private members. Preserve local method naming. Keep English comments focused on non-obvious invariants. No repository formatter or linter configuration is present; avoid unrelated reformatting.
 
 ## Testing Guidelines
 
