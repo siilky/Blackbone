@@ -270,6 +270,40 @@ namespace Testing
             AssertEx::IsZero( memcmp( writeBuf, readBuf, sizeof( readBuf ) ) );
         }
 
+        TEST_METHOD( ExecDirectExitCode )
+        {
+            ExecDirectExitCode( GetTestHelperHost32() );
+            ExecDirectExitCode( GetTestHelperHost64() );
+        }
+
+        // The exit code must stay a result even when it reads as a failure status:
+        // RtlNtStatusToDosErrorNoTeb returns the customer status 0xE0000001 unchanged.
+        // 0xFFFFFFFF would not do: Thread::ExitCode returns it when it cannot read the code
+        void ExecDirectExitCode( const std::wstring& hostPath )
+        {
+            Process process;
+            AssertEx::NtSuccess( process.CreateAndAttach( hostPath, true, true ) );
+
+            auto pFn = process.modules().GetNtdllExport( "RtlNtStatusToDosErrorNoTeb" );
+            AssertEx::IsTrue( pFn.success() );
+
+            auto exitCode = process.remote().ExecDirect( pFn->procAddress, 0xE0000001 );
+            process.Terminate();
+
+            AssertEx::NtSuccess( exitCode.status );
+            AssertEx::AreEqual( DWORD( 0xE0000001 ), exitCode.result() );
+        }
+
+        // An unattached Process creates threads through the null process handle, which the system rejects
+        TEST_METHOD( ExecDirectCreationFailure )
+        {
+            Process process;
+            auto exitCode = process.remote().ExecDirect( 0, 0 );
+
+            AssertEx::AreEqual( STATUS_INVALID_HANDLE, exitCode.status );
+            AssertEx::IsFalse( exitCode.result_data.has_value() );
+        }
+
     private:
         char _cbuf[MAX_PATH] = { };
         wchar_t _wbuf[MAX_PATH] = { };

@@ -1329,7 +1329,13 @@ NTSTATUS MMap::CreateActx( const pe::PEImage& image  )
 
         pCode->Write( 0, (*a)->getCodeSize(), (*a)->make() );
 
-        result = _process.remote().ExecDirect( pCode->ptr<ptr_t>(), _pAContext.ptr<size_t>() + sizeof( ptr_t ) );
+        auto exitCode = _process.remote().ExecDirect( pCode->ptr<ptr_t>(), _pAContext.ptr<size_t>() + sizeof( ptr_t ) );
+        if (!exitCode)
+            return exitCode.status;
+
+        // The exit code is the 32-bit CreateActCtxW handle; sign extension keeps its
+        // INVALID_HANDLE_VALUE equal to the native one on an x64 host
+        result = static_cast<int32_t>(exitCode.result());
     }
     // Native way
     else

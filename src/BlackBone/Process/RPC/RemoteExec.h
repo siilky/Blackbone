@@ -84,8 +84,8 @@ public:
     /// </summary>
     /// <param name="pCode">Entry point</param>
     /// <param name="arg">Thread function argument</param>
-    /// <returns>Thread exit code</returns>
-    BLACKBONE_API DWORD ExecDirect( ptr_t pCode, ptr_t arg );
+    /// <returns>Thread creation status; thread exit code as the result</returns>
+    BLACKBONE_API call_result_t<DWORD> ExecDirect( ptr_t pCode, ptr_t arg );
 
     /// <summary>
     /// Generate assembly code for remote call.

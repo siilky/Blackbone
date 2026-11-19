@@ -170,7 +170,7 @@ int main( int /*argc*/, char* /*argv[]*/ )
         if (GetModuleHandleWPtr)
         {
             // Direct execution in the new thread without stub
-            [[maybe_unused]] DWORD mod = remote.ExecDirect( GetModuleHandleWPtr->procAddress, 0 );
+            [[maybe_unused]] auto mod = remote.ExecDirect( GetModuleHandleWPtr->procAddress, 0 );
         }
 
         // Execute in the new thread using stub

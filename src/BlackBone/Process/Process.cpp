@@ -129,10 +129,11 @@ NTSTATUS Process::CreateAndAttach(
 NTSTATUS Process::EnsureInit()
 {
     auto pProc = _modules.GetNtdllExport( "NtYieldExecution", mt_default, Sections );
-    if (pProc)
-        return remote().ExecDirect( pProc->procAddress, 0 );
+    if (!pProc)
+        return STATUS_NOT_FOUND;
 
-    return STATUS_NOT_FOUND;
+    auto exitCode = remote().ExecDirect( pProc->procAddress, 0 );
+    return exitCode ? static_cast<NTSTATUS>(exitCode.result()) : exitCode.status;
 }
 
 RemoteHook& Process::hooks()

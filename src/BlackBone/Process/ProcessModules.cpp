@@ -484,14 +484,18 @@ call_result_t<ModuleDataPtr> ProcessModules::Inject( const std::wstring& path, T
     // Retry with LoadLibrary if possible
     if (!NT_SUCCESS(status) && pLoadLibrary && sameArch)
     {
-        auto result = _proc.remote().ExecDirect( pLoadLibrary->procAddress, modName->ptr() + ustrSize );
-        if (result == 0)
-        {
-            return status;
-        }
+        auto loaded = _proc.remote().ExecDirect( pLoadLibrary->procAddress, modName->ptr() + ustrSize );
+        if (!loaded)
+            return loaded.status;
     }
 
-    return GetModule( path, LdrList, img.mType() );
+    // The LoadLibraryW exit code truncates the HMODULE, and an x64 base with zero low 32 bits would
+    // read as a failure, so the loader list decides whether either load succeeded
+    mod = GetModule( path, LdrList, img.mType() );
+    if (!mod && !NT_SUCCESS( status ))
+        return status;
+
+    return mod;
 }
 
 /// <summary>
@@ -932,7 +936,12 @@ bool ProcessModules::InjectPureIL(
     }
 
     // run ze codez
-    _proc.remote().ExecDirect( (ptr_t)codeAddress, 0 );
+    auto thread = _proc.remote().ExecDirect( (ptr_t)codeAddress, 0 );
+    if (!thread)
+    {
+        returnCode = thread.status;
+        return false;
+    }
 
     // Get the managed return value
     address.Read( 0, 4, &returnCode );
