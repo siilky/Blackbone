@@ -642,20 +642,18 @@ using namespace asmjit::host;
 /// <param name="netAssemblyPath">Path to image</param>
 /// <param name="netAssemblyMethod">Method to call</param>
 /// <param name="netAssemblyArgs">Arguments passed into method</param>
-/// <param name="returnCode">Return code</param>
-/// <returns>true on success</returns>
-bool ProcessModules::InjectPureIL(
+/// <returns>Managed return value, or an NTSTATUS for host failures / HRESULT for CLR failures</returns>
+call_result_t<DWORD> ProcessModules::InjectPureIL(
     const std::wstring& netVersion,
     const std::wstring& netAssemblyPath,
     const std::wstring& netAssemblyMethod,
-    const std::wstring& netAssemblyArgs,
-    DWORD& returnCode
+    const std::wstring& netAssemblyArgs
     )
 {
     // split netAssemblyMethod string into class and method names
     size_t idx = netAssemblyMethod.find_last_of( '.' );
     if (idx == std::wstring::npos)
-        return false;
+        return STATUS_INVALID_PARAMETER;
 
     std::wstring MethodName = netAssemblyMethod.substr( idx + 1 );
     std::wstring tmp = netAssemblyMethod;
@@ -664,10 +662,7 @@ bool ProcessModules::InjectPureIL(
 
     auto mem = _memory.Allocate( 0x10000 );
     if (!mem)
-    {
-        returnCode = 7;
-        return false;
-    }
+        return mem.status;
 
     auto address = std::move( mem.result() );
     uintptr_t offset = 4;
@@ -689,11 +684,9 @@ bool ProcessModules::InjectPureIL(
         *(ofstArr[i]) = address.ptr<uintptr_t>() + offset;
 
         // runtime version to use
-        if (address.Write( offset, len * sizeof(wchar_t) + 2, strArr[i]->c_str( ) ) != STATUS_SUCCESS)
-        {
-            returnCode = 5;
-            return false;
-        }
+        NTSTATUS status = address.Write( offset, len * sizeof(wchar_t) + 2, strArr[i]->c_str( ) );
+        if (!NT_SUCCESS( status ))
+            return status;
 
         offset = Align( offset + len * sizeof( wchar_t ) + 2, sizeof( uint64_t ) );
     }
@@ -703,11 +696,9 @@ bool ProcessModules::InjectPureIL(
     GUID GArray[] = { CLSID_CLRMetaHost, IID_ICLRMetaHost, IID_ICLRRuntimeInfo, CLSID_CLRRuntimeHost, IID_ICLRRuntimeHost };
 
     // COM object GUIDs
-    if (address.Write( offset, sizeof(GArray), GArray ) != STATUS_SUCCESS)
-    {
-        returnCode = 10;
-        return false;
-    }
+    NTSTATUS status = address.Write( offset, sizeof(GArray), GArray );
+    if (!NT_SUCCESS( status ))
+        return status;
 
     uintptr_t address_CLSID_CLRMetaHost    = address.ptr<uintptr_t>() + offset + 0;
     uintptr_t address_IID_ICLRMetaHost     = address.ptr<uintptr_t>() + offset + 0x10;
@@ -719,19 +710,18 @@ bool ProcessModules::InjectPureIL(
 
     std::wstring libName = L"mscoree.dll";
 
-    NameResolve::Instance().ResolvePath( libName, L"", L"", NameResolve::EnsureFullPath, _proc );
+    status = NameResolve::Instance().ResolvePath( libName, L"", L"", NameResolve::EnsureFullPath, _proc );
+    if (!NT_SUCCESS( status ))
+        return status;
 
     auto pMscoree = Inject( libName );
-    if(!pMscoree)
-    {
-        returnCode = pMscoree.status;
-        return false;
-    }
+    if (!pMscoree)
+        return pMscoree.status;
 
     // CLRCreateInstance address
     auto pfnCreateInstance = GetExport( pMscoree.result(), "CLRCreateInstance" );
     if (!pfnCreateInstance)
-        return false;
+        return pfnCreateInstance.status;
 
     // Scary assembler code incoming!
     auto pAsm = AsmFactory::GetAssembler( _proc.core().isWow64() );
@@ -742,12 +732,9 @@ bool ProcessModules::InjectPureIL(
     a.EnableX64CallStack( false );
 
     Label L_Exit = a->newLabel();
-    Label L_Error1 = a->newLabel();
     Label L_Error2 = a->newLabel();
     Label L_Error3 = a->newLabel();
-    Label L_Error4 = a->newLabel();
     Label L_Error5 = a->newLabel();
-    Label L_Error6 = a->newLabel();
     Label L_SkipStart = a->newLabel();
     Label L_ReleaseInterface = a->newLabel();
 
@@ -776,8 +763,8 @@ bool ProcessModules::InjectPureIL(
     // CLRCreateInstance()
     a.GenCall( (uintptr_t)pfnCreateInstance->procAddress, { address_CLSID_CLRMetaHost, address_IID_ICLRMetaHost, &stack_MetaHost } );
     // success?
-    a->test( a->zax, a->zax );
-    a->jnz( L_Error1 );
+    a->test( eax, eax );
+    a->js( L_Exit );
 
     // pMetaHost->GetRuntime()
     a->mov( a->zax, stack_MetaHost );
@@ -785,8 +772,8 @@ bool ProcessModules::InjectPureIL(
     a->mov( callReg, a->intptr_ptr( a->zcx, 3 * sizeof( void* ) ) );
     a.GenCall( callReg, { a->zcx, address_VersionString, address_IID_ICLRRuntimeInfo, &stack_RuntimeInfo } );
     // success?
-    a->test( a->zax, a->zax );
-    a->jnz( L_Error2 );
+    a->test( eax, eax );
+    a->js( L_Error2 );
     
     // pRuntimeInterface->IsStarted()
     a->mov( a->zcx, stack_RuntimeInfo );
@@ -794,8 +781,8 @@ bool ProcessModules::InjectPureIL(
     a->mov( callReg, a->intptr_ptr( a->zax, 14 * sizeof( void* ) ) );
     a.GenCall( callReg, { a->zcx, &stack_IsStarted, &stack_StartupFlags } );
     // success?
-    a->test( a->zax, a->zax );
-    a->jnz( L_Error3 );
+    a->test( eax, eax );
+    a->js( L_Error3 );
 
     // pRuntimeTime->GetInterface()
     a->mov( a->zcx, stack_RuntimeInfo );
@@ -803,8 +790,8 @@ bool ProcessModules::InjectPureIL(
     a->mov( callReg, a->intptr_ptr( a->zax, 9 * sizeof( void* ) ) );
     a.GenCall( callReg, { a->zcx, address_CLSID_CLRRuntimeHost, address_IID_ICLRRuntimeHost, &stack_RuntimeHost } );
     // success?
-    a->test( a->zax, a->zax );
-    a->jnz( L_Error3 );
+    a->test( eax, eax );
+    a->js( L_Error3 );
 
     // jump if already started
     a->cmp( stack_IsStarted, a->zsi );
@@ -816,8 +803,8 @@ bool ProcessModules::InjectPureIL(
     a->mov( callReg, a->intptr_ptr( a->zax, 3 * sizeof( void* ) ) );
     a.GenCall( callReg, { a->zcx } );
     // success?
-    a->test( a->zax, a->zax );
-    a->jnz( L_Error5 );
+    a->test( eax, eax );
+    a->js( L_Error5 );
 
     // pRuntimeHost->ExecuteInDefaultAppDomain()
     a->bind( L_SkipStart );
@@ -828,8 +815,8 @@ bool ProcessModules::InjectPureIL(
     a.GenCall( callReg, { a->zcx, address_netAssemblyDll, address_netAssemblyClass, address_netAssemblyMethod,
                           address_netAssemblyArgs, &stack_returnCode } );
     // success?
-    a->test( a->zax, a->zax );
-    a->jnz( L_Error6 );
+    a->test( eax, eax );
+    a->js( L_Error5 );
 
     // Release unneeded interfaces
     a->mov( a->zcx, stack_RuntimeHost );
@@ -858,58 +845,35 @@ bool ProcessModules::InjectPureIL(
 
     a->ret();
 
-    // CLRCreateInstance() failed
-    a->bind( L_Error1 );
-    a->mov( a->zax, 1 );
-    a->jmp( L_Exit );
-
     // pMetaHost->GetRuntime() failed
     a->bind( L_Error2 );
+    // Release calls overwrite EAX, so preserve the failing HRESULT in the unused result slot.
+    a->mov( stack_returnCode, eax );
     a->mov( a->zcx, stack_MetaHost );
     a->call( L_ReleaseInterface );
-    a->mov( a->zax, 2 );
+    a->mov( eax, stack_returnCode );
     a->jmp( L_Exit );
 
-    // pRuntimeInterface->IsStarted() failed
+    // IsStarted() or GetInterface() failed
     a->bind( L_Error3 );
+    a->mov( stack_returnCode, eax );
     a->mov( a->zcx, stack_RuntimeInfo );
     a->call( L_ReleaseInterface );
     a->mov( a->zcx, stack_MetaHost );
     a->call( L_ReleaseInterface );
-    a->mov( a->zax, 3 );
+    a->mov( eax, stack_returnCode );
     a->jmp( L_Exit );
 
-    // pRuntimeTime->GetInterface() failed
-    a->bind( L_Error4 );
-    a->mov( a->zcx, stack_RuntimeInfo );
-    a->call( L_ReleaseInterface );
-    a->mov( a->zcx, stack_MetaHost );
-    a->call( L_ReleaseInterface );
-    a->mov( a->zax, 4 );
-    a->jmp( L_Exit );
-
-    // pRuntimeHost->Start() failed
+    // Start() or ExecuteInDefaultAppDomain() failed
     a->bind( L_Error5 );
+    a->mov( stack_returnCode, eax );
     a->mov( a->zcx, stack_RuntimeHost );
     a->call( L_ReleaseInterface );
     a->mov( a->zcx, stack_RuntimeInfo );
     a->call( L_ReleaseInterface );
     a->mov( a->zcx, stack_MetaHost );
     a->call( L_ReleaseInterface );
-    a->mov( a->zax, 5 );
-    a->jmp( L_Exit );
-
-    // pRuntimeHost->ExecuteInDefaultAppDomain() failed
-    a->bind( L_Error6 );
-    a->push( a->zax );
-    a->mov( a->zcx, stack_RuntimeHost );
-    a->call( L_ReleaseInterface );
-    a->mov( a->zcx, stack_RuntimeInfo );
-    a->call( L_ReleaseInterface );
-    a->mov( a->zcx, stack_MetaHost );
-    a->call( L_ReleaseInterface );
-    a->mov( a->zax, 6 );
-    a->pop( a->zax );
+    a->mov( eax, stack_returnCode );
     a->jmp( L_Exit );
 
     // void __fastcall ReleaseInterface(IUnknown* pInterface)
@@ -929,24 +893,24 @@ bool ProcessModules::InjectPureIL(
 
     a->setBaseAddress( codeAddress );
     a->relocCode( codeBuffer.data() );
-    if (address.Write( offset, codeSize, codeBuffer.data() ) != STATUS_SUCCESS)
-    {
-        returnCode = 17;
-        return false;
-    }
+    status = address.Write( offset, codeSize, codeBuffer.data() );
+    if (!NT_SUCCESS( status ))
+        return status;
 
     // run ze codez
     auto thread = _proc.remote().ExecDirect( (ptr_t)codeAddress, 0 );
     if (!thread)
-    {
-        returnCode = thread.status;
-        return false;
-    }
+        return thread.status;
+    if (FAILED( static_cast<HRESULT>(thread.result()) ))
+        return static_cast<NTSTATUS>(thread.result());
 
     // Get the managed return value
-    address.Read( 0, 4, &returnCode );
+    DWORD returnCode = 0;
+    status = address.Read( 0, sizeof( returnCode ), &returnCode );
+    if (!NT_SUCCESS( status ))
+        return status;
 
-    return true;
+    return returnCode;
 }
 
 #endif // COMPILER_MSVC

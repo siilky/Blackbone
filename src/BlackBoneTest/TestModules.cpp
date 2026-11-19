@@ -71,6 +71,27 @@ public:
         AssertEx::IsFalse( _proc.modules().Unlink( mod ) );
     }
 
+    TEST_METHOD( InjectPureILInvalidMethod )
+    {
+        for (const auto* method : { L"", L"Method" })
+        {
+            auto result = _proc.modules().InjectPureIL( L"v4.0.30319", L"unused.dll", method, L"" );
+            AssertEx::AreEqual( STATUS_INVALID_PARAMETER, result.status );
+            AssertEx::IsFalse( result.success() );
+            AssertEx::IsFalse( result.result_data.has_value() );
+        }
+    }
+
+    TEST_METHOD( InjectPureILAllocationFailure )
+    {
+        Process unattached;
+        auto result = unattached.modules().InjectPureIL( L"v4.0.30319", L"unused.dll", L"Class.Method", L"" );
+
+        AssertEx::AreEqual( STATUS_INVALID_HANDLE, result.status );
+        AssertEx::IsFalse( result.success() );
+        AssertEx::IsFalse( result.result_data.has_value() );
+    }
+
     TEST_METHOD( InjectUnload )
     {
         InjectUnload( GetTestHelperHost32(), GetTestHelperDll32() );

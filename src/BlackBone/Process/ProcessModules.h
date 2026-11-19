@@ -175,14 +175,12 @@ public:
     /// <param name="netAssemblyPath">Path to image</param>
     /// <param name="netAssemblyMethod">Method to call</param>
     /// <param name="netAssemblyArgs">Arguments passed into method</param>
-    /// <param name="returnCode">Return code</param>
-    /// <returns>true on success</returns>
-    BLACKBONE_API bool InjectPureIL(
+    /// <returns>Managed return value, or an NTSTATUS for host failures / HRESULT for CLR failures</returns>
+    BLACKBONE_API call_result_t<DWORD> InjectPureIL(
         const std::wstring& netVersion,
         const std::wstring& netAssemblyPath,
         const std::wstring& netAssemblyMethod,
-        const std::wstring& netAssemblyArgs,
-        DWORD& returnCode
+        const std::wstring& netAssemblyArgs
         );
 #endif
 

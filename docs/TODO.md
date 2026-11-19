@@ -12,6 +12,18 @@
 - **Action**: map an x64 image with a manifest into a WOW64 target and check that its initializers run inside the created activation context; then make the stub store the handle explicitly, report the `CreateActCtxW` failure cause, and set the flags like the native branch, or remove the path if it cannot work.
 - **Done when**: a test maps an x64 image with a manifest into a WOW64 target from x86 and x64 hosts and observes the activation context, and a failed `CreateActCtxW` on that path returns a failure status.
 
+## Verify and fix the CLR stub ABI in `ProcessModules::InjectPureIL`
+
+- **Problem**: the generated stub passes the vtable address instead of the COM interface pointer as `this` to `ICLRMetaHost::GetRuntime`. Its nested `ReleaseInterface` helper calls `Release` on x64 without reserving its own shadow space or restoring the required call-site stack alignment. The assembler follows the target's bitness, but the call register, prologue, interface-pointer sizes and vtable offsets follow the host build, so mixed-bitness calls can generate incompatible code or layouts. These mismatches are established from source; concrete CLR failures have not been reproduced, and current tests cover only failures before CLR execution.
+- **Action**: add a minimal .NET Framework fixture, reproduce the affected public call paths, and correct the receiver, nested call frame and target-dependent code generation. Preserve the separation between host NTSTATUS, CLR HRESULT and the managed return value. Reject any unsupported host/target combination explicitly before emitting or executing incompatible code.
+- **Done when**: tests exercise x86 and x64 targets from both host architectures and verify the managed return value (including nonzero values), the original HRESULT from failing CLR steps through interface cleanup, and safe interface release. Every supported combination passes; unsupported combinations are documented and return an explicit failure status.
+
+## Report a failed wait in `RemoteExec::ExecDirect`
+
+- **Problem**: `ExecDirect` joins the thread that `ProcessThreads::CreateNew` returns and ignores the result of `Thread::Join`. `CreateNew` retries a refused `THREAD_ALL_ACCESS` creation with `THREAD_QUERY_LIMITED_INFORMATION` and, without the driver, returns that handle unpromoted; it lacks `SYNCHRONIZE`, so `WaitForSingleObject` fails at once and `ExecDirect` reports the still-running thread's `STILL_ACTIVE` as a successful exit code. On Windows 11 build 26300, non-elevated, creating a thread in an ordinary target never refuses the full access, so the path was not reached there; other builds and protected targets are unverified.
+- **Action**: return a failure status from `ExecDirect` when the join fails instead of reading the exit code.
+- **Done when**: a failed join makes `ExecDirect` return a failure status with no value; the branch is covered by a test if a driver-free way to obtain the limited handle exists, otherwise its reachability is recorded with the change.
+
 ## Report missing RPC environments in `NtLdr` and `MExcept`
 
 - **Problem**: of the eight `RemoteExec::ExecInWorkerThread` calls in `NtLdr` and `MExcept`, five discard the status:
@@ -38,9 +50,9 @@
 
 ## Support current Windows builds in the driver
 
-- **Problem**: `BBInitDynamicData` (`src/BlackBoneDrv/BlackBoneDrv.c`) fills the offsets of undocumented kernel structures (`EPROCESS` protection, object table, VAD root and mitigation flags; `KTHREAD` previous mode; `ETHREAD` exit status; `KPROCESS` execute options) and the SSDT indices of `NtCreateThreadEx` and `NtTerminateThread` from a table keyed by exact build number: 10586, 14393, 15063, 16299, 17134, 17763, 18362/18363, and 19041. Any other build returns `STATUS_NOT_SUPPORTED`, and `DriverEntry` aborts the load, so the driver does not load on Windows 10 20H2 and later (builds 19042–19045) or on any Windows 11 build. Library features that need the driver (`DriverControl`, driver-backed `RemoteMemory`) are unavailable there.
+- **Problem**: `BBInitDynamicData` (`src/BlackBoneDrv/BlackBoneDrv.c`) fills the offsets of undocumented kernel structures (`EPROCESS` protection, object table, VAD root and mitigation flags; `KTHREAD` previous mode; `ETHREAD` exit status; `KPROCESS` execute options) and the SSDT indices of `NtCreateThreadEx` and `NtTerminateThread` from a table keyed by exact build number: 10586, 14393, 15063, 16299, 17134, 17763, 18362/18363, and 19041. Any other build returns `STATUS_NOT_SUPPORTED`, and `DriverEntry` aborts the load, so the driver does not load on Windows 10 20H2 and later (builds 19042–19045) or on any Windows 11 build. Library features that need the driver (`DriverControl`, driver-backed `RemoteMemory`) are unavailable there. So is the fallback in `ProcessThreads::CreateNew`, which creates a thread with `THREAD_QUERY_LIMITED_INFORMATION` when `THREAD_ALL_ACCESS` is refused and lets the driver promote the handle; without the driver the system grants the requested access, so the fallback never runs. From an x86 host into an x86 target, `NtCreateThreadEx` refuses that limited access (also with `SYNCHRONIZE`) with `STATUS_ACCESS_DENIED`, so on x86 hosts the fallback cannot succeed; the cause is not established.
 - **Action**: derive the offsets and indices for the supported builds from the matching `ntoskrnl` symbols, in the same spirit as the ntdll symbol sources, instead of extending the hand-written table; decide which builds are supported and keep `STATUS_NOT_SUPPORTED` for the rest.
-- **Done when**: the driver loads and the driver-dependent tests pass on at least one current Windows 10 and one current Windows 11 build in test-signing mode, and the supported range is documented.
+- **Done when**: the driver loads and the driver-dependent tests pass on at least one current Windows 10 and one current Windows 11 build in test-signing mode, the `CreateNew` fallback with handle promotion works from x86 and x64 hosts, and the supported range is documented.
 
 ## Cover native 32-bit Windows in the ntdll fingerprint catalog
 
