@@ -112,6 +112,8 @@ Presets choose the library linkage and the C runtime; tests and samples use the 
 
 Outputs go to `build/<arch>-<preset>/<config>/`. The same choice is available without presets through `BUILD_SHARED_LIBS` and `CMAKE_MSVC_RUNTIME_LIBRARY`; the tests find the `Testing/` helpers only when the build tree is a direct subdirectory of `build/`. A DLL with the static CRT is rejected, because the library API passes STL objects between modules.
 
+The presets run CMake's compiler checks in the Release configuration: Debug compiles with `/Zi /FS`, which needs `mspdbsrv.exe`, and a sandboxed build environment such as an AppContainer cannot use it, so the checks would fail there before any project code compiles.
+
 All targets compile with `/sdl`. Release uses whole-program optimization (`/GL`, `/LTCG`); a static library built with it links only with the same MSVC version, so a consumer on another toolset configures with `-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF` (`scripts/build.ps1 -NoLtcg`).
 
 Options:

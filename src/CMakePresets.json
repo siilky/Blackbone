@@ -6,7 +6,8 @@
       "hidden": true,
       "description": "Run from a Visual Studio developer shell; its target architecture selects the compiler and names the build directory",
       "generator": "Ninja Multi-Config",
-      "binaryDir": "${sourceDir}/../build/$env{VSCMD_ARG_TGT_ARCH}-${presetName}"
+      "binaryDir": "${sourceDir}/../build/$env{VSCMD_ARG_TGT_ARCH}-${presetName}",
+      "cacheVariables": { "CMAKE_TRY_COMPILE_CONFIGURATION": "Release" }
     },
     {
       "name": "static-mt",
