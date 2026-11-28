@@ -61,6 +61,13 @@ public:
         );
 
     /// <summary>
+    /// Finalize at the remote execution address and execute in a new thread.
+    /// Consumes the assembler on success or failure; do not reuse or retry it.
+    /// </summary>
+    BLACKBONE_API NTSTATUS ExecInNewThread(
+        asmjit::x86::Assembler& assembler, uint64_t& callResult, eThreadModeSwitch modeSwitch = AutoSwitch );
+
+    /// <summary>
     /// Execute code in context of our worker thread
     /// </summary>
     /// <param name="pCode">Code to execute. It is copied into the target without relocation, so it must be position-independent: an AsmJit call or jump to an absolute address, or an x86 reference to a label address, breaks there; call through a register, as GenCall does</param>
@@ -68,6 +75,12 @@ public:
     /// <param name="callResult">Execution result</param>
     /// <returns>Status</returns>
     BLACKBONE_API NTSTATUS ExecInWorkerThread( PVOID pCode, size_t size, uint64_t& callResult );
+
+    /// <summary>
+    /// Finalize at the remote execution address and execute in the worker thread.
+    /// Consumes the assembler on success or failure; do not reuse or retry it.
+    /// </summary>
+    BLACKBONE_API NTSTATUS ExecInWorkerThread( asmjit::x86::Assembler& assembler, uint64_t& callResult );
 
     /// <summary>
     /// Execute code in context of any existing thread
@@ -78,6 +91,12 @@ public:
     /// <param name="thd">Target thread</param>
     /// <returns>Status</returns>
     BLACKBONE_API NTSTATUS ExecInAnyThread( PVOID pCode, size_t size, uint64_t& callResult, ThreadPtr& thread );
+
+    /// <summary>
+    /// Finalize at the remote execution address and execute in an existing thread.
+    /// Consumes the assembler on success or failure; do not reuse or retry it.
+    /// </summary>
+    BLACKBONE_API NTSTATUS ExecInAnyThread( asmjit::x86::Assembler& assembler, uint64_t& callResult, ThreadPtr& thread );
 
     /// <summary>
     /// Create new thread with specified entry point and argument
@@ -124,8 +143,8 @@ public:
     /// <param name="a">Target assembly helper</param>
     BLACKBONE_API void SaveCallResult( IAsmHelper& a, uint32_t retOffset = RET_OFFSET )
     {
-        a->mov( a->zdx, _userData[_currentBufferIdx].ptr() + retOffset );
-        a->mov( asmjit::host::dword_ptr( a->zdx ), a->zax );
+        a->mov( a->zdx(), _userData[_currentBufferIdx].ptr() + retOffset );
+        a->mov( asmjit::x86::dword_ptr( a->zdx() ), a->zax() );
     }
 
     /// <summary>
@@ -199,6 +218,9 @@ private:
     /// </summary>
     /// <returns>Status code</returns>
     NTSTATUS CreateAPCEvent();
+
+    // Reserve payload and wrapper together before finalization fixes their execution addresses.
+    NTSTATUS ReserveCode( size_t size );
 
     /// <summary>
     /// Copy executable code into remote codecave for future execution

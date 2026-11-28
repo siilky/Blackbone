@@ -136,7 +136,8 @@ private:
     /// Build remote hook function
     /// </summary>
     /// <param name="opType">Hooked function</param>
-    void BuildGenericHookFn( OperationType opType );
+    /// <returns>Status code</returns>
+    NTSTATUS BuildGenericHookFn( OperationType opType );
 
     /// <summary>
     /// Build hook trampoline

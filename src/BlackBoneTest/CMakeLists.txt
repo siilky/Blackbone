@@ -28,6 +28,10 @@ endif()
 target_include_directories(BlackBoneTest PRIVATE ${UNITTEST_DIR}/include)
 target_link_directories(BlackBoneTest PRIVATE ${UNITTEST_DIR}/lib)
 target_link_libraries(BlackBoneTest PRIVATE BlackBone)
+# Emits code through the public AsmJit types; see BLACKBONE_EXPORT_ASMJIT in BlackBone.
+if(BUILD_SHARED_LIBS AND NOT BLACKBONE_EXPORT_ASMJIT)
+    target_link_libraries(BlackBoneTest PRIVATE AsmJit)
+endif()
 
 # The test runner reports where an assertion failed only through the stack trace, which it
 # resolves from the test module's PDB; Release produces none by default. /DEBUG alone would

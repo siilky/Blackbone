@@ -1,11 +1,5 @@
 # TODO
 
-## Upgrade AsmJit to the maintained upstream as a Git submodule
-
-- **Problem**: `src/3rd_party/AsmJit` is a December 2014 snapshot with local patches (`Build.h` trace macros, removed forced exports, a `Config.h` that maps `BLACKBONE_STATIC`/`BLACKBONE_EXPORTS` onto AsmJit linkage). It receives no fixes, and upstream `asmjit/asmjit` has since replaced the whole API (`CodeHolder`, `x86::Assembler`, `Environment`; newer releases also renamed members to snake_case), so the snapshot cannot be swapped in place.
-- **Action**: add `asmjit/asmjit` as a submodule pinned to a tagged or reviewed commit, build it from the CMake project with static embedding, and port every code generator: `Asm/AsmHelper32.cpp`, `Asm/AsmHelper64.cpp`, `AsmVariant`/`AsmStack`, `ManualMap/MMap.cpp`, `Process/ProcessModules.cpp`, `Process/RPC/RemoteExec.cpp`, `Process/RPC/RemoteMemory.cpp`, `Process/RPC/RemoteLocalHook.cpp`, local hooks, and the tests. Code emitted for a remote process must be relocated to the remote base address, and a 32-bit build must still emit x64 code for WOW64 targets (`AsmHelper64` from an x86 host).
-- **Done when**: `src/3rd_party/AsmJit` is gone, the submodule builds in every CMake preset for x86 and x64, and the native test suite shows no new failures against the pre-upgrade baseline on both architectures, including the WOW64 paths.
-
 ## Verify the activation context path for x64 images in WOW64 targets
 
 - **Problem**: `MMap::CreateActx` creates the activation context of an x64 image mapped into a WOW64 target through `RemoteExec::ExecDirect` and a hand-written x86 stub instead of the worker thread. No test maps an x64 image into a WOW64 target, so the path is unverified end to end. The stub stores the `CreateActCtxW` result into the handle slot that `RunModuleInitializers` and `ProbeRemoteSxS` read only through `dw( '\x01\x02' )` (`add [edx], eax` into a zeroed slot) next to a commented-out `mov`, and it ends the thread with that result, which `CreateActx` checks against `INVALID_HANDLE_VALUE`. On failure, `CreateActx` reports `RemoteExec::GetLastStatus()`, a slot of the RPC environment that this stub never writes, so this path reports a stale status, possibly a success. Unlike the native branch, the stub always sets `ACTCTX_FLAG_RESOURCE_NAME_VALID`, also when the manifest path names an extracted standalone manifest.
@@ -18,16 +12,12 @@
 - **Action**: add a minimal .NET Framework fixture, reproduce the affected public call paths, and correct the receiver, nested call frame and target-dependent code generation. Preserve the separation between host NTSTATUS, CLR HRESULT and the managed return value. Reject any unsupported host/target combination explicitly before emitting or executing incompatible code.
 - **Done when**: tests exercise x86 and x64 targets from both host architectures and verify the managed return value (including nonzero values), the original HRESULT from failing CLR steps through interface cleanup, and safe interface release. Every supported combination passes; unsupported combinations are documented and return an explicit failure status.
 
-## Report missing RPC environments in `NtLdr` and `MExcept`
+## Report missing RPC environments in `NtLdr`
 
-- **Problem**: of the eight `RemoteExec::ExecInWorkerThread` calls in `NtLdr` and `MExcept`, five discard the status:
-  - `NtLdr::InsertInvertedFunctionTable` rereads the table and reports `STATUS_NOT_FOUND`, losing the cause;
-  - `NtLdr::UnloadTLS` and `NtLdr::UnlinkTreeNode` create their own environment, discard the status of both the creation and the call, and report success;
-  - `NtLdr::InsertTreeNode` returns `void`;
-  - `MExcept::RemoveVEH` frees its allocations and returns success.
-
-  `NtLdr::AddStaticTLSEntry` and `MExcept::CreateVEH` propagate the status, and `NtLdr::AllocateInHeap` falls back to a virtual-memory allocation by design. Public entry points reach the discarding calls without the environment `MMap` creates: `Process::nativeLdr().CreateNTReference()` for a new image allocates the loader entry through the fallback, drops the failed tree insertion, and returns `true`; `ProcessModules::Unlink` reaches `UnlinkTreeNode`. Within `MMap` the environment exists, so there only `RemoveVEH` can lose a real failure.
-- **Action**: propagate the status from every discarding call, keeping the `AllocateInHeap` fallback. Following [ADR 0001](adr/0001-process-binds-one-target.md), rule 3, a call without the environment it needs reports `STATUS_INVALID_PARAMETER` rather than creating one implicitly.
+- **Problem**: `NtLdr::InsertInvertedFunctionTable`, `NtLdr::UnloadTLS`, `NtLdr::UnlinkTreeNode` and `MExcept::RemoveVEH` return the failure of their `RemoteExec::ExecInWorkerThread` call, but two gaps remain:
+  - `NtLdr::UnloadTLS` and `NtLdr::UnlinkTreeNode` create their own RPC environment implicitly and ignore the status of that creation; `UnlinkTreeNode` reports any failure only as a null entry, so `NtLdr::Unlink` (reached from `ProcessModules::Unlink`) returns `false` without the cause;
+  - `NtLdr::InsertTreeNode` returns `void` and only traces a failed call, so `Process::nativeLdr().CreateNTReference()` for a new image without the environment `MMap` creates allocates the loader entry through the `AllocateInHeap` fallback, drops the failed tree insertion, and returns `true`.
+- **Action**: propagate the `InsertTreeNode` failure to `CreateNTReference`, keeping the `AllocateInHeap` fallback. Following [ADR 0001](adr/0001-process-binds-one-target.md), rule 3, a call without the environment it needs reports `STATUS_INVALID_PARAMETER` rather than creating one implicitly.
 - **Done when**: each such call path returns its failure status; covered by a test that calls `CreateNTReference` for a new image without an environment.
 
 ## Keep one exception handler per mapped image in `MExcept`
@@ -53,3 +43,21 @@
 - **Problem**: the catalog's x86 entries come from the WOW64 ntdll of 64-bit Windows (`wntdll.pdb`). The native ntdll of 32-bit Windows 10 is a separate build, Winbindex does not index it, and false unique matches of WOW64 fingerprints against it were never measured, so `SymbolLoader::LoadCatalog` resolves nothing on a 32-bit OS and symbols there come only from PDBs ([ADR 0004](adr/0004-ntdll-fingerprint-catalog.md)).
 - **Action**: obtain native x86 ntdll builds of Windows 10 22H2 (for example from cumulative updates in the Microsoft Update Catalog) and their PDBs; measure whether the existing x86 entries resolve them to the PDB RVAs with no foreign unique match; then either enable the catalog on a 32-bit OS or generate separate entries keyed so that WOW64 and native x86 entries cannot apply to each other.
 - **Done when**: the catalog resolves the covered native x86 builds to their PDB RVAs in the generator's validation, and `LoadCatalog` on a 32-bit OS applies only entries validated against native x86 builds.
+
+## Install the WDK in the driver workflow
+
+- **Problem**: `.github/workflows/driver.yaml` builds `BlackBoneDrv.sln` on `windows-latest`, which now resolves to the `windows-2025-vs2026` image without the WDK, so every compile fails with C1083 on `ntifs.h` (runs on 2026-11-17 and 2026-11-19 at `master`). The workflow still uses `actions/checkout@v1` and `microsoft/setup-msbuild@v1.0.2`, which GitHub forces from Node.js 20 onto Node.js 24 with a deprecation warning.
+- **Action**: provide the WDK on the runner, for example through the `Microsoft.Windows.WDK.x64` NuGet package that Microsoft documents for CI builds, with an SDK and toolset that the driver project accepts, and update the checkout and MSBuild actions.
+- **Done when**: the Driver workflow builds `Win10Release` x64 green on a push to `master`.
+
+## Resume the hijacked thread when `ExecInAnyThread` throws
+
+- **Problem**: `RemoteExec::ExecInAnyThread( PVOID, size_t, ... )` suspends the target thread, builds the context-switch wrapper, and resumes the thread only on paths that return. Two calls inside that interval throw `std::bad_alloc` on host memory exhaustion: `AsmFactory::GetAssembler` (allocation, or `IAsmHelper` construction when the AsmJit holder cannot initialize) and `IAsmHelper::Finalize` (its result vector). An exception unwinds past `Resume`, so the target thread stays suspended for good. The assembler creation already threw inside this interval before the AsmJit upgrade; the upgrade added the finalization.
+- **Action**: make every exit from the suspended interval resume the thread, including exceptions, without changing the throwing contract of `GetAssembler` and `Finalize` or the returned statuses. Prefer building the wrapper before `Suspend` where the saved instruction pointer allows it; otherwise resume through a scope-bound guard.
+- **Done when**: every path from `Suspend` to the return of `ExecInAnyThread` resumes the thread, and a temporary fault injection that throws right after `Suspend` leaves the target thread running.
+
+## Encode far `JumpMovRegRet` jumps for x64 targets from an x86 host
+
+- **Problem**: `RemoteLocalHook::GenerateJump` emits the far jump of the `JumpMovRegRet` strategy (`mov reg, imm64; jmp reg`) with `AsmFactory::GetAssembler()`, which follows the host architecture. In an x86 host hooking a 64-bit target at a distance beyond ±2 GB, the x86 assembler cannot encode the 64-bit register, `GenerateJump` returns 0, and `PrepareHook` or `SetHook` fails with `STATUS_UNSUCCESSFUL`. The default `JumpPushMovRet` strategy is hand-encoded and unaffected. The limitation predates the AsmJit upgrade, which kept the host-based assembler selection; it has not been reproduced.
+- **Action**: select the assembler by the target bitness (`x64`) in `GenerateJump`, and check the near-jump path for the same mismatch.
+- **Done when**: a test from an x86 host hooks a 64-bit target with `JumpMovRegRet` across more than 2 GB, or that combination is documented as unsupported and rejected with an explicit status.

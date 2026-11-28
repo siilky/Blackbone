@@ -63,15 +63,25 @@ public:
         // Construct jump to hook handler
 #ifdef USE64
         // mov gs:[0x28], this
-        (*jmpToHook)->mov( asmjit::host::rax, (uint64_t)this );
-        (*jmpToHook)->mov( asmjit::host::qword_ptr_abs( 0x28 ).setSegment( asmjit::host::gs ), asmjit::host::rax );
+        (*jmpToHook)->mov( asmjit::x86::rax, (uint64_t)this );
+        asmjit::x86::Mem tibPtr = asmjit::x86::qword_ptr_abs( 0x28 );
+        tibPtr.set_segment( asmjit::x86::gs );
+        (*jmpToHook)->mov( tibPtr, asmjit::x86::rax );
 #else
         // mov fs:[0x14], this
-        (*jmpToHook)->mov( asmjit::host::dword_ptr_abs( 0x14 ).setSegment( asmjit::host::fs ), (uint32_t)this );
+        asmjit::x86::Mem tibPtr = asmjit::x86::dword_ptr_abs( 0x14 );
+        tibPtr.set_segment( asmjit::x86::fs );
+        (*jmpToHook)->mov( tibPtr, (uint32_t)this );
 #endif // USE64
 
-        (*jmpToHook)->jmp( (asmjit::Ptr)this->_internalHandler );
-        (*jmpToHook)->relocCode( this->_buf );
+        if ((*jmpToHook)->jmp( asmjit::Imm( reinterpret_cast<uintptr_t>(this->_internalHandler) ) ) != asmjit::Error::kOk)
+            return false;
+
+        auto hookCode = IAsmHelper::Finalize( *jmpToHook->assembler(), reinterpret_cast<uintptr_t>(this->_buf) );
+        if (!hookCode || hookCode->size() > 0x100)
+            return false;
+
+        memcpy( this->_buf, hookCode->data(), hookCode->size() );
 
         // Modify VTable copy
         if (copyVtable)

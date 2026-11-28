@@ -467,16 +467,16 @@ call_result_t<ModuleDataPtr> ProcessModules::Inject( const std::wstring& path, T
     if (pThread != nullptr)
     {
         if (pThread == _proc.remote().getWorker())
-            status = _proc.remote().ExecInWorkerThread( (*a)->make(), (*a)->getCodeSize(), res );
+            status = _proc.remote().ExecInWorkerThread( *a->assembler(), res );
         else
-            status = _proc.remote().ExecInAnyThread( (*a)->make(), (*a)->getCodeSize(), res, pThread );
+            status = _proc.remote().ExecInAnyThread( *a->assembler(), res, pThread );
 
         if (NT_SUCCESS( status ))
             status = static_cast<NTSTATUS>(res);
     }
     else
     {
-        status = _proc.remote().ExecInNewThread( (*a)->make(), (*a)->getCodeSize(), res, switchMode );
+        status = _proc.remote().ExecInNewThread( *a->assembler(), res, switchMode );
         if (NT_SUCCESS( status ))
             status = static_cast<NTSTATUS>(res);
     }
@@ -531,7 +531,7 @@ NTSTATUS ProcessModules::Unload( const ModuleDataPtr& hMod )
     if (!NT_SUCCESS( status ))
         return status;
 
-    status = _proc.remote().ExecInNewThread( (*a)->make(), (*a)->getCodeSize(), res, threadSwitch );
+    status = _proc.remote().ExecInNewThread( *a->assembler(), res, threadSwitch );
     if (!NT_SUCCESS( status ))
         return status;
 
@@ -631,7 +631,7 @@ void ProcessModules::UpdateModuleCache( eModSeachType search, eModType type )
 
 
 using namespace asmjit;
-using namespace asmjit::host;
+using namespace asmjit::x86;
 
 #ifdef COMPILER_MSVC
 
@@ -731,12 +731,12 @@ call_result_t<DWORD> ProcessModules::InjectPureIL(
     // Stack will be reserved manually
     a.EnableX64CallStack( false );
 
-    Label L_Exit = a->newLabel();
-    Label L_Error2 = a->newLabel();
-    Label L_Error3 = a->newLabel();
-    Label L_Error5 = a->newLabel();
-    Label L_SkipStart = a->newLabel();
-    Label L_ReleaseInterface = a->newLabel();
+    Label L_Exit = a->new_label();
+    Label L_Error2 = a->new_label();
+    Label L_Error3 = a->new_label();
+    Label L_Error5 = a->new_label();
+    Label L_SkipStart = a->new_label();
+    Label L_ReleaseInterface = a->new_label();
 
     // stack variables for the injected code
     ALLOC_STACK_VAR( sa, stack_MetaHost,     ICLRMetaHost* );
@@ -747,18 +747,18 @@ call_result_t<DWORD> ProcessModules::InjectPureIL(
     ALLOC_STACK_VAR( sa, stack_returnCode,   HRESULT );
 
 #ifdef USE64
-    GpReg callReg = r13;
+    asmjit::x86::Gp callReg = r13;
 
 #else
-    GpReg callReg = edx;
+    asmjit::x86::Gp callReg = edx;
 
-    a->push( a->zbp );
-    a->mov( a->zbp, a->zsp );
+    a->push( a->zbp() );
+    a->mov( a->zbp(), a->zsp() );
 #endif
 
     // function prologue  
-    a->sub( a->zsp, Align( sa.getTotalSize(), 0x10 ) + 8 );
-    a->xor_( a->zsi, a->zsi );
+    a->sub( a->zsp(), Align( sa.getTotalSize(), 0x10 ) + 8 );
+    a->xor_( a->zsi(), a->zsi() );
 
     // CLRCreateInstance()
     a.GenCall( (uintptr_t)pfnCreateInstance->procAddress, { address_CLSID_CLRMetaHost, address_IID_ICLRMetaHost, &stack_MetaHost } );
@@ -767,41 +767,41 @@ call_result_t<DWORD> ProcessModules::InjectPureIL(
     a->js( L_Exit );
 
     // pMetaHost->GetRuntime()
-    a->mov( a->zax, stack_MetaHost );
-    a->mov( a->zcx, a->intptr_ptr( a->zax ) );
-    a->mov( callReg, a->intptr_ptr( a->zcx, 3 * sizeof( void* ) ) );
-    a.GenCall( callReg, { a->zcx, address_VersionString, address_IID_ICLRRuntimeInfo, &stack_RuntimeInfo } );
+    a->mov( a->zax(), stack_MetaHost );
+    a->mov( a->zcx(), a->intptr_ptr( a->zax() ) );
+    a->mov( callReg, a->intptr_ptr( a->zcx(), 3 * sizeof( void* ) ) );
+    a.GenCall( callReg, { a->zcx(), address_VersionString, address_IID_ICLRRuntimeInfo, &stack_RuntimeInfo } );
     // success?
     a->test( eax, eax );
     a->js( L_Error2 );
     
     // pRuntimeInterface->IsStarted()
-    a->mov( a->zcx, stack_RuntimeInfo );
-    a->mov( a->zax, a->intptr_ptr( a->zcx ) );
-    a->mov( callReg, a->intptr_ptr( a->zax, 14 * sizeof( void* ) ) );
-    a.GenCall( callReg, { a->zcx, &stack_IsStarted, &stack_StartupFlags } );
+    a->mov( a->zcx(), stack_RuntimeInfo );
+    a->mov( a->zax(), a->intptr_ptr( a->zcx() ) );
+    a->mov( callReg, a->intptr_ptr( a->zax(), 14 * sizeof( void* ) ) );
+    a.GenCall( callReg, { a->zcx(), &stack_IsStarted, &stack_StartupFlags } );
     // success?
     a->test( eax, eax );
     a->js( L_Error3 );
 
     // pRuntimeTime->GetInterface()
-    a->mov( a->zcx, stack_RuntimeInfo );
-    a->mov( a->zax, a->intptr_ptr( a->zcx ) );
-    a->mov( callReg, a->intptr_ptr( a->zax, 9 * sizeof( void* ) ) );
-    a.GenCall( callReg, { a->zcx, address_CLSID_CLRRuntimeHost, address_IID_ICLRRuntimeHost, &stack_RuntimeHost } );
+    a->mov( a->zcx(), stack_RuntimeInfo );
+    a->mov( a->zax(), a->intptr_ptr( a->zcx() ) );
+    a->mov( callReg, a->intptr_ptr( a->zax(), 9 * sizeof( void* ) ) );
+    a.GenCall( callReg, { a->zcx(), address_CLSID_CLRRuntimeHost, address_IID_ICLRRuntimeHost, &stack_RuntimeHost } );
     // success?
     a->test( eax, eax );
     a->js( L_Error3 );
 
     // jump if already started
-    a->cmp( stack_IsStarted, a->zsi );
+    a->cmp( stack_IsStarted, a->zsi() );
     a->jne( L_SkipStart ); 
 
     // pRuntimeHost->Start()
-    a->mov( a->zcx, stack_RuntimeHost );
-    a->mov( a->zax, a->intptr_ptr( a->zcx ) );
-    a->mov( callReg, a->intptr_ptr( a->zax, 3 * sizeof( void* ) ) );
-    a.GenCall( callReg, { a->zcx } );
+    a->mov( a->zcx(), stack_RuntimeHost );
+    a->mov( a->zax(), a->intptr_ptr( a->zcx() ) );
+    a->mov( callReg, a->intptr_ptr( a->zax(), 3 * sizeof( void* ) ) );
+    a.GenCall( callReg, { a->zcx() } );
     // success?
     a->test( eax, eax );
     a->js( L_Error5 );
@@ -809,38 +809,38 @@ call_result_t<DWORD> ProcessModules::InjectPureIL(
     // pRuntimeHost->ExecuteInDefaultAppDomain()
     a->bind( L_SkipStart );
 
-    a->mov( a->zcx, stack_RuntimeHost );
-    a->mov( a->zax, a->intptr_ptr( a->zcx ) );
-    a->mov( callReg, a->intptr_ptr( a->zax, 11 * sizeof( void* ) ) );
-    a.GenCall( callReg, { a->zcx, address_netAssemblyDll, address_netAssemblyClass, address_netAssemblyMethod,
+    a->mov( a->zcx(), stack_RuntimeHost );
+    a->mov( a->zax(), a->intptr_ptr( a->zcx() ) );
+    a->mov( callReg, a->intptr_ptr( a->zax(), 11 * sizeof( void* ) ) );
+    a.GenCall( callReg, { a->zcx(), address_netAssemblyDll, address_netAssemblyClass, address_netAssemblyMethod,
                           address_netAssemblyArgs, &stack_returnCode } );
     // success?
     a->test( eax, eax );
     a->js( L_Error5 );
 
     // Release unneeded interfaces
-    a->mov( a->zcx, stack_RuntimeHost );
+    a->mov( a->zcx(), stack_RuntimeHost );
     a->call( L_ReleaseInterface );
-    a->mov( a->zcx, stack_RuntimeInfo );
+    a->mov( a->zcx(), stack_RuntimeInfo );
     a->call( L_ReleaseInterface );
-    a->mov( a->zcx, stack_MetaHost );
+    a->mov( a->zcx(), stack_MetaHost );
     a->call( L_ReleaseInterface );
 
     // Write the managed code's return value to the first DWORD
     // in the allocated buffer
     a->mov( eax, stack_returnCode );
-    a->mov( a->zdx, address.ptr<uintptr_t>() );
-    a->mov( dword_ptr( a->zdx ), eax );
-    a->mov( a->zax, 0 );
+    a->mov( a->zdx(), address.ptr<uintptr_t>() );
+    a->mov( dword_ptr( a->zdx() ), eax );
+    a->mov( a->zax(), 0 );
 
     // stack restoration
     a->bind( L_Exit );
 
 #ifdef USE64
-    a->add( a->zsp, Align( sa.getTotalSize(), 0x10 ) + 8 );
+    a->add( a->zsp(), Align( sa.getTotalSize(), 0x10 ) + 8 );
 #else
-    a->mov( a->zsp, a->zbp );
-    a->pop( a->zbp );
+    a->mov( a->zsp(), a->zbp() );
+    a->pop( a->zbp() );
 #endif
 
     a->ret();
@@ -849,7 +849,7 @@ call_result_t<DWORD> ProcessModules::InjectPureIL(
     a->bind( L_Error2 );
     // Release calls overwrite EAX, so preserve the failing HRESULT in the unused result slot.
     a->mov( stack_returnCode, eax );
-    a->mov( a->zcx, stack_MetaHost );
+    a->mov( a->zcx(), stack_MetaHost );
     a->call( L_ReleaseInterface );
     a->mov( eax, stack_returnCode );
     a->jmp( L_Exit );
@@ -857,9 +857,9 @@ call_result_t<DWORD> ProcessModules::InjectPureIL(
     // IsStarted() or GetInterface() failed
     a->bind( L_Error3 );
     a->mov( stack_returnCode, eax );
-    a->mov( a->zcx, stack_RuntimeInfo );
+    a->mov( a->zcx(), stack_RuntimeInfo );
     a->call( L_ReleaseInterface );
-    a->mov( a->zcx, stack_MetaHost );
+    a->mov( a->zcx(), stack_MetaHost );
     a->call( L_ReleaseInterface );
     a->mov( eax, stack_returnCode );
     a->jmp( L_Exit );
@@ -867,33 +867,33 @@ call_result_t<DWORD> ProcessModules::InjectPureIL(
     // Start() or ExecuteInDefaultAppDomain() failed
     a->bind( L_Error5 );
     a->mov( stack_returnCode, eax );
-    a->mov( a->zcx, stack_RuntimeHost );
+    a->mov( a->zcx(), stack_RuntimeHost );
     a->call( L_ReleaseInterface );
-    a->mov( a->zcx, stack_RuntimeInfo );
+    a->mov( a->zcx(), stack_RuntimeInfo );
     a->call( L_ReleaseInterface );
-    a->mov( a->zcx, stack_MetaHost );
+    a->mov( a->zcx(), stack_MetaHost );
     a->call( L_ReleaseInterface );
     a->mov( eax, stack_returnCode );
     a->jmp( L_Exit );
 
     // void __fastcall ReleaseInterface(IUnknown* pInterface)
     a->bind( L_ReleaseInterface );
-    a->mov( a->zax, a->zcx );
-    a->mov( a->zcx, a->intptr_ptr( a->zax ) );
-    a->mov( callReg, a->intptr_ptr( a->zcx, 2 * sizeof( void* ) ) );
-    a.GenCall( callReg, { a->zax } );
+    a->mov( a->zax(), a->zcx() );
+    a->mov( a->zcx(), a->intptr_ptr( a->zax() ) );
+    a->mov( callReg, a->intptr_ptr( a->zcx(), 2 * sizeof( void* ) ) );
+    a.GenCall( callReg, { a->zax() } );
 
     a->ret();
 
-    // write JIT code to target
-    size_t codeSize = a->getCodeSize();
+    // Finalize for the actual remote address, retaining its full width on an x86 host.
     ptr_t codeAddress = address.ptr() + offset;
+    auto codeBuffer = IAsmHelper::Finalize( *a.assembler(), codeAddress );
+    if (!codeBuffer)
+        return codeBuffer.status;
+    if (offset > address.size() || codeBuffer->size() > address.size() - offset)
+        return STATUS_BUFFER_TOO_SMALL;
 
-    std::vector<uint8_t> codeBuffer( codeSize );
-
-    a->setBaseAddress( codeAddress );
-    a->relocCode( codeBuffer.data() );
-    status = address.Write( offset, codeSize, codeBuffer.data() );
+    status = address.Write( offset, codeBuffer->size(), codeBuffer->data() );
     if (!NT_SUCCESS( status ))
         return status;
 

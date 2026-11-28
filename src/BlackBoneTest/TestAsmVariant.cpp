@@ -238,5 +238,75 @@ namespace Testing
             AssertEx::AreEqual( size_t( 10 ), a.size );
             AssertEx::AreEqual( reinterpret_cast<uint64_t>(&big), a.imm_val64 );
         }
+
+        TEST_METHOD( GpLvalue )
+        {
+            asmjit::x86::Gp gp = asmjit::x86::rdx;
+            AsmVariant a( gp );
+
+            AssertEx::AreEqual( AsmVariant::reg, a.type );
+            AssertEx::AreEqual( sizeof( uintptr_t ), a.size );
+            AssertEx::AreEqual( asmjit::x86::rdx.id(), a.reg_val.id() );
+        }
+
+        TEST_METHOD( GpConst )
+        {
+            AsmVariant a( asmjit::x86::rdx );
+
+            AssertEx::AreEqual( AsmVariant::reg, a.type );
+            AssertEx::AreEqual( sizeof( uintptr_t ), a.size );
+            AssertEx::AreEqual( asmjit::x86::rdx.id(), a.reg_val.id() );
+        }
+
+        TEST_METHOD( GpRvalue )
+        {
+            auto asmPtr = AsmFactory::GetAssembler();
+            AsmVariant a( (*asmPtr)->zdx() );
+
+            AssertEx::AreEqual( AsmVariant::reg, a.type );
+            AssertEx::AreEqual( sizeof( uintptr_t ), a.size );
+            AssertEx::AreEqual( asmjit::x86::rdx.id(), a.reg_val.id() );
+        }
+
+        TEST_METHOD( MemValue )
+        {
+            AsmVariant a( asmjit::x86::Mem( asmjit::x86::rsp, 8 ) );
+
+            AssertEx::AreEqual( AsmVariant::mem, a.type );
+            AssertEx::AreEqual( sizeof( uintptr_t ), a.size );
+            AssertEx::AreEqual( asmjit::x86::rsp.id(), a.mem_val.base_id() );
+            AssertEx::AreEqual( int64_t( 8 ), a.mem_val.offset() );
+        }
+
+        TEST_METHOD( MemPtr )
+        {
+            asmjit::x86::Mem mem( asmjit::x86::rsp, 8 );
+            AsmVariant a( &mem );
+
+            AssertEx::AreEqual( AsmVariant::mem_ptr, a.type );
+            AssertEx::AreEqual( sizeof( uintptr_t ), a.size );
+            AssertEx::AreEqual( asmjit::x86::rsp.id(), a.mem_val.base_id() );
+            AssertEx::AreEqual( int64_t( 8 ), a.mem_val.offset() );
+        }
+
+        TEST_METHOD( MemConstPtr )
+        {
+            const asmjit::x86::Mem mem( asmjit::x86::rsp, 8 );
+            AsmVariant a( &mem );
+
+            AssertEx::AreEqual( AsmVariant::mem_ptr, a.type );
+            AssertEx::AreEqual( sizeof( uintptr_t ), a.size );
+            AssertEx::AreEqual( asmjit::x86::rsp.id(), a.mem_val.base_id() );
+            AssertEx::AreEqual( int64_t( 8 ), a.mem_val.offset() );
+        }
+
+        TEST_METHOD( FunctionPtrReg )
+        {
+            AsmFunctionPtr a( asmjit::x86::rdx );
+
+            AssertEx::AreEqual( AsmVariant::reg, a.type );
+            AssertEx::AreEqual( sizeof( uintptr_t ), a.size );
+            AssertEx::AreEqual( asmjit::x86::rdx.id(), a.reg_val.id() );
+        }
     };
 }

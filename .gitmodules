@@ -1,0 +1,3 @@
+[submodule "src/3rd_party/asmjit-upstream"]
+	path = src/3rd_party/asmjit-upstream
+	url = https://github.com/asmjit/asmjit.git

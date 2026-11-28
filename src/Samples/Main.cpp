@@ -153,12 +153,27 @@ int main( int /*argc*/, char* /*argv[]*/ )
         auto& a = *asmPtr;
 
         a.GenPrologue();
-        a->add( a->zcx, a->zdx );
-        a->mov( a->zax, a->zcx );
+        a->add( a->zcx(), a->zdx() );
+        a->mov( a->zax(), a->zcx() );
         a.GenEpilogue();
 
-        auto func = reinterpret_cast<uintptr_t( __fastcall* )(uintptr_t, uintptr_t)>(a->make());
-        [[maybe_unused]] uintptr_t r = func( 10, 5 );
+        // Finalize at the executable allocation the code runs from; any failure skips the demo
+        const size_t capacity = a->code()->code_size();
+        if (void* mem = VirtualAlloc( nullptr, capacity, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE ))
+        {
+            auto code = IAsmHelper::Finalize( *a.assembler(), reinterpret_cast<uintptr_t>(mem) );
+            if (code && code->size() <= capacity)
+            {
+                memcpy( mem, code->data(), code->size() );
+                if (FlushInstructionCache( GetCurrentProcess(), mem, code->size() ))
+                {
+                    auto func = reinterpret_cast<uintptr_t( __fastcall* )(uintptr_t, uintptr_t)>(mem);
+                    [[maybe_unused]] uintptr_t r = func( 10, 5 );
+                }
+            }
+
+            VirtualFree( mem, 0, MEM_RELEASE );
+        }
     }
 
     // Remote code execution
@@ -183,7 +198,7 @@ int main( int /*argc*/, char* /*argv[]*/ )
             a.GenEpilogue();
 
             uint64_t result = 0;
-            remote.ExecInNewThread( a->make(), a->getCodeSize(), result );
+            remote.ExecInNewThread( *a.assembler(), result );
         }
 
         // Execute in main thread
@@ -197,7 +212,7 @@ int main( int /*argc*/, char* /*argv[]*/ )
             a.GenEpilogue();
 
             uint64_t result = 0;
-            remote.ExecInAnyThread( a->make(), a->getCodeSize(), result, mainThread );
+            remote.ExecInAnyThread( *a.assembler(), result, mainThread );
         }
     }
 

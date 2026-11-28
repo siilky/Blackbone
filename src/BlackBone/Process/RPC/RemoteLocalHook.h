@@ -54,9 +54,13 @@ public:
     ~RemoteLocalHook();
 
     void SetJumpStrategy(eJumpStrategy strategy);
-    void SetJumpRegister(const asmjit::X86GpReg& reg);
+    void SetJumpRegister( asmjit::x86::Gp reg );
 
-    NTSTATUS SetHook( ptr_t address, asmjit::Assembler& hook );
+    /// <summary>
+    /// Install remote hook using emitted code.
+    /// Consumes <paramref name="hook"/>'s attached CodeHolder on both success and failure; do not reuse or retry.
+    /// </summary>
+    NTSTATUS SetHook( ptr_t address, asmjit::x86::Assembler& hook );
     NTSTATUS Restore();
 
     NTSTATUS PrepareHook( ptr_t address, size_t maxHookSize );
@@ -80,7 +84,7 @@ private:
     HookCtx _ctx;
     MemBlock _hookData;
     eJumpStrategy _jumpStrategy = JumpPushMovRet;
-    const asmjit::X86GpReg* _jumpRegister = &asmjit::host::rax;
+    asmjit::x86::Gp _jumpRegister = asmjit::x86::rax;
 
     bool _prepared = false;
     bool _hooked = false;

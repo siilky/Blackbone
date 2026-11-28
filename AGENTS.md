@@ -17,7 +17,7 @@ Run from the repository root in PowerShell 7:
 
 ```powershell
 ./scripts/build.ps1 -Test
-./scripts/build.ps1 -Arch x64,x86 -Preset static-mt,static-md,dll -Test
+./scripts/build.ps1 -Arch x64,x86 -Preset static-mt,static-md,dll,dll-asmjit -Test
 MSBuild.exe src/BlackBoneDrv/BlackBoneDrv.sln /p:Platform=x64 /p:Configuration=Win10Release
 ```
 

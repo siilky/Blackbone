@@ -43,9 +43,9 @@ void RemoteLocalHook::SetJumpStrategy(eJumpStrategy strategy)
 	_jumpStrategy = strategy;
 }
 
-void RemoteLocalHook::SetJumpRegister(const asmjit::X86GpReg& reg)
+void RemoteLocalHook::SetJumpRegister( asmjit::x86::Gp reg )
 {
-	_jumpRegister = &reg;
+	_jumpRegister = reg;
 }
 
 size_t RemoteLocalHook::GetDisplacedOriginalCode( uint8_t* code )
@@ -70,6 +70,12 @@ NTSTATUS RemoteLocalHook::PrepareHook( ptr_t address, size_t maxHookSize )
     bool x64 = !_process.core().isWow64();
 
     _ctx.hookJumpCodeSize = GenerateJump( _ctx.hookJumpCode, _hookData.ptr(), address, x64 );
+    if (_ctx.hookJumpCodeSize == 0)
+    {
+		_hookData.Free();
+		_hookData = MemBlock();
+		return STATUS_UNSUCCESSFUL;
+    }
 
     status = CopyOldCode( x64 );
     if (!NT_SUCCESS( status )) {
@@ -83,7 +89,7 @@ NTSTATUS RemoteLocalHook::PrepareHook( ptr_t address, size_t maxHookSize )
     return STATUS_SUCCESS;
 }
 
-NTSTATUS RemoteLocalHook::SetHook( ptr_t address, asmjit::Assembler& hook )
+NTSTATUS RemoteLocalHook::SetHook( ptr_t address, asmjit::x86::Assembler& hook )
 {
 	bool x64 = !_process.core().isWow64();
     auto& mem = _process.memory();
@@ -91,46 +97,44 @@ NTSTATUS RemoteLocalHook::SetHook( ptr_t address, asmjit::Assembler& hook )
     NTSTATUS status = STATUS_SUCCESS;
 
     if (!_prepared) {
-    	status = PrepareHook( address, hook.getCodeSize() );
+		asmjit::CodeHolder* code = hook.code();
+		if (!code || code->code_size() == 0) {
+			return STATUS_INVALID_PARAMETER;
+		}
+
+		status = PrepareHook( address, code->code_size() );
     	if (!NT_SUCCESS( status )) {
     		return status;
     	}
     }
 
-    uint8_t hookCode[256];
-    uint8_t* heapHookCode = nullptr; // Only used if hook.getCodeSize() > sizeof(hookCode)
-
-    if (hook.getCodeSize() > sizeof(hookCode)) {
-    	heapHookCode = new uint8_t[hook.getCodeSize()];
+    auto hookCode = IAsmHelper::Finalize( hook, _hookData.ptr() );
+    if (!hookCode) {
+		return hookCode.status;
     }
 
-    hook.setBaseAddress( _hookData.ptr() );
-	hook.relocCode( heapHookCode ? heapHookCode : hookCode );
-
-	uint8_t jmpBackCode[sizeof(_ctx.hookJumpCode)];
-	uint8_t jmpBackCodeSize;
-
-	jmpBackCodeSize = GenerateJump(jmpBackCode, address + _ctx.origCodeSize, _hookData.ptr() + hook.getCodeSize() + _ctx.origCodeSize, x64);
-
-	if (hook.getCodeSize() > (_ctx.thunkAddr - _hookData.ptr())) {
-    	// Can happen if PrepareHook() was called manually with maxCodeSize < hook.getCodeSize().
-		delete[] heapHookCode;
+	if (hookCode->size() > (_ctx.thunkAddr - _hookData.ptr())) {
+		// Can happen if PrepareHook() was called manually with maxHookSize < finalized hook size.
     	return STATUS_NO_MEMORY;
     }
 
-    mem.Write( _hookData.ptr(), hook.getCodeSize(), heapHookCode ? heapHookCode : hookCode );
+	uint8_t jmpBackCode[sizeof(_ctx.hookJumpCode)];
+	uint8_t jmpBackCodeSize = GenerateJump( jmpBackCode, address + _ctx.origCodeSize, _ctx.thunkAddr + _ctx.origCodeSize, x64 );
+	if (jmpBackCodeSize == 0) {
+		return STATUS_UNSUCCESSFUL;
+	}
+
+    mem.Write( _hookData.ptr(), hookCode->size(), hookCode->data() );
 	mem.Write( _ctx.thunkAddr, _ctx.origCodeSize, _ctx.patchedOrigCode );
 	mem.Write( _ctx.thunkAddr + _ctx.origCodeSize, jmpBackCodeSize, jmpBackCode );
 
 	// Fill region between end of hook and start of thunk with nop. This region is normally empty, but can be non-empty
-	// if PrepareHook() was called manually with maxCodeSize > hook.getCodeSize().
-	for (ptr_t addr = _hookData.ptr() + hook.getCodeSize() ; addr < _ctx.thunkAddr ; addr++)
+	// if PrepareHook() was called manually with maxHookSize > finalized hook size or relocation shrank the address table.
+	for (ptr_t addr = _hookData.ptr() + hookCode->size(); addr < _ctx.thunkAddr; addr++)
 	{
 		uint8_t nop = 0x90;
 		mem.Write(addr, nop);
 	}
-
-	delete[] heapHookCode;
 
 	DWORD flOld = 0;
 	mem.Protect( address, _ctx.hookJumpCodeSize, PAGE_EXECUTE_READWRITE, &flOld );
@@ -281,12 +285,23 @@ uint8_t RemoteLocalHook::GenerateJump( uint8_t* code, ptr_t toAddr, ptr_t fromAd
 			}
 			break;
 		case JumpMovRegRet:
+		{
 			// Alternative method that overwrites a register, but keeps the stack untouched. See #2:
 			//		https://www.ragestorm.net/blogs/?p=107
-			a->mov(*_jumpRegister, (uint64_t) toAddr);
-			a->jmp(*_jumpRegister);
-			size = a->relocCode(code);
+			if (a->mov( _jumpRegister, (uint64_t)toAddr ) != asmjit::Error::kOk ||
+				a->jmp( _jumpRegister ) != asmjit::Error::kOk)
+			{
+				return 0;
+			}
+
+			auto jumpCode = IAsmHelper::Finalize( *a.assembler(), fromAddr );
+			if (!jumpCode || jumpCode->size() > sizeof( _ctx.hookJumpCode ))
+				return 0;
+
+			size = jumpCode->size();
+			memcpy( code, jumpCode->data(), size );
 			break;
+		}
 		}
 	}
 	else

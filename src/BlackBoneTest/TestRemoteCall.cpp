@@ -304,6 +304,28 @@ namespace Testing
             AssertEx::IsFalse( exitCode.result_data.has_value() );
         }
 
+        // The wrapper that ExecInNewThread appends after the payload must fit into the code block,
+        // which starts as one page, even when the payload nearly fills that page
+        TEST_METHOD( ExecInNewThreadLargePayload )
+        {
+            constexpr size_t codeBlockSize = 0x1000;
+            constexpr size_t payloadSize = codeBlockSize - 0x10;
+
+            Process process;
+            AssertEx::NtSuccess( process.Attach( GetCurrentProcessId() ) );
+            AssertEx::NtSuccess( process.remote().CreateRPCEnvironment() );
+
+            auto a = AsmFactory::GetAssembler();
+            (*a)->mov( (*a)->zax(), 0x1234 );
+            while ((*a)->offset() < payloadSize)
+                (*a)->nop();
+            (*a)->ret();
+
+            uint64_t callResult = 0;
+            AssertEx::NtSuccess( process.remote().ExecInNewThread( *a->assembler(), callResult ) );
+            AssertEx::AreEqual( uint64_t( 0x1234 ), callResult );
+        }
+
     private:
         char _cbuf[MAX_PATH] = { };
         wchar_t _wbuf[MAX_PATH] = { };

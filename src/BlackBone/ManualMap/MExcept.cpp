@@ -304,13 +304,20 @@ NTSTATUS MExcept::CreateVEH( Process& proc, ModuleData& mod, bool partial )
             auto adapter = AsmFactory::GetAssembler( AsmFactory::asm32 );
             adapter->GenPrologue();
             // Support both stdcall and fastcall LdrProtectMrdata; the frame reset discards an unused stack argument.
-            (*adapter)->mov( asmjit::host::ecx, asmjit::host::dword_ptr( asmjit::host::ebp, 8 ) );
-            (*adapter)->push( asmjit::host::ecx );
-            (*adapter)->mov( asmjit::host::eax, pProtect );
-            (*adapter)->call( asmjit::host::eax );
+            (*adapter)->mov( asmjit::x86::ecx, asmjit::x86::dword_ptr( asmjit::x86::ebp, 8 ) );
+            (*adapter)->push( asmjit::x86::ecx );
+            (*adapter)->mov( asmjit::x86::eax, pProtect );
+            (*adapter)->call( asmjit::x86::eax );
             adapter->GenEpilogue( false, 4 );
 
-            NTSTATUS status = _pVEHCode.Write( handlerSize, (*adapter)->getCodeSize(), (*adapter)->make() );
+            auto code = IAsmHelper::Finalize( *adapter->assembler(), _pVEHCode.ptr() + handlerSize );
+            if (!code)
+            {
+                _pVEHCode.Free();
+                return code.status;
+            }
+
+            NTSTATUS status = _pVEHCode.Write( handlerSize, code->size(), code->data() );
             if (!NT_SUCCESS( status ))
             {
                 _pVEHCode.Free();
@@ -347,7 +354,7 @@ NTSTATUS MExcept::CreateVEH( Process& proc, ModuleData& mod, bool partial )
     proc.remote().AddReturnWithEvent( *a, mod.type );
     a->GenEpilogue();
 
-    NTSTATUS status = proc.remote().ExecInWorkerThread( (*a)->make(), (*a)->getCodeSize(), result );
+    NTSTATUS status = proc.remote().ExecInWorkerThread( *a->assembler(), result );
     if (result != 0)
     {
         _hVEH = result;
@@ -388,7 +395,10 @@ NTSTATUS MExcept::RemoveVEH( Process& proc, bool partial, eModType mt )
     // Destroy table and handler
     if (!partial)
     {
-        proc.remote().ExecInWorkerThread( (*a)->make(), (*a)->getCodeSize(), result );
+        NTSTATUS status = proc.remote().ExecInWorkerThread( *a->assembler(), result );
+        if (!NT_SUCCESS( status ))
+            return status;
+
         _pVEHCode.Free();
         _hVEH = 0;
 

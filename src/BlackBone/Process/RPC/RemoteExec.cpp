@@ -24,6 +24,55 @@ RemoteExec::~RemoteExec()
     TerminateWorker();
 }
 
+NTSTATUS RemoteExec::ExecInNewThread( asmjit::x86::Assembler& assembler, uint64_t& callResult, eThreadModeSwitch modeSwitch )
+{
+    if (!assembler.code())
+        return STATUS_INVALID_PARAMETER;
+
+    NTSTATUS status = ReserveCode( assembler.code()->code_size() );
+    if (!NT_SUCCESS( status ))
+        return status;
+
+    auto code = IAsmHelper::Finalize( assembler, _userCode[_currentBufferIdx].ptr() );
+    if (!code)
+        return code.status;
+
+    // CopyCode cannot grow this reservation: final size is bounded by the pre-final code_size().
+    return ExecInNewThread( code->data(), code->size(), callResult, modeSwitch );
+}
+
+NTSTATUS RemoteExec::ExecInWorkerThread( asmjit::x86::Assembler& assembler, uint64_t& callResult )
+{
+    if (!assembler.code())
+        return STATUS_INVALID_PARAMETER;
+
+    NTSTATUS status = ReserveCode( assembler.code()->code_size() );
+    if (!NT_SUCCESS( status ))
+        return status;
+
+    auto code = IAsmHelper::Finalize( assembler, _userCode[_currentBufferIdx].ptr() );
+    if (!code)
+        return code.status;
+
+    return ExecInWorkerThread( code->data(), code->size(), callResult );
+}
+
+NTSTATUS RemoteExec::ExecInAnyThread( asmjit::x86::Assembler& assembler, uint64_t& callResult, ThreadPtr& thread )
+{
+    if (!assembler.code())
+        return STATUS_INVALID_PARAMETER;
+
+    NTSTATUS status = ReserveCode( assembler.code()->code_size() );
+    if (!NT_SUCCESS( status ))
+        return status;
+
+    auto code = IAsmHelper::Finalize( assembler, _userCode[_currentBufferIdx].ptr() );
+    if (!code)
+        return code.status;
+
+    return ExecInAnyThread( code->data(), code->size(), callResult, thread );
+}
+
 /// <summary>
 /// Create new thread and execute code in it. Wait until execution ends
 /// </summary>
@@ -74,21 +123,29 @@ NTSTATUS RemoteExec::ExecInNewThread(
         {
             a->GenCall( createActStack->procAddress, { _userData[_currentBufferIdx].ptr() + 0x3100 } );
 
-            (*a)->mov( (*a)->zax, _userData[_currentBufferIdx].ptr() + 0x3100 );
-            (*a)->mov( (*a)->zax, (*a)->intptr_ptr( (*a)->zax ) );
+            (*a)->mov( (*a)->zax(), _userData[_currentBufferIdx].ptr() + 0x3100 );
+            (*a)->mov( (*a)->zax(), (*a)->intptr_ptr( (*a)->zax() ) );
 
-            (*a)->mov( (*a)->zdx, asmjit::host::dword_ptr_abs( 0x30 ).setSegment( asmjit::host::gs ) );
-            (*a)->mov( (*a)->intptr_ptr( (*a)->zdx, 0x2C8 ), (*a)->zax );
+            auto tebPtr = asmjit::x86::dword_ptr_abs( 0x30 );
+            tebPtr.set_segment( asmjit::x86::gs );
+            (*a)->mov( (*a)->zdx(), tebPtr );
+            (*a)->mov( (*a)->intptr_ptr( (*a)->zdx(), 0x2C8 ), (*a)->zax() );
         }
     }
 
     a->GenCall( _userCode[_currentBufferIdx].ptr(), { } );
-    (*a)->mov( (*a)->zdx, _userData[_currentBufferIdx].ptr() + INTRET_OFFSET );
-    (*a)->mov( asmjit::host::dword_ptr( (*a)->zdx ), (*a)->zax );
+    (*a)->mov( (*a)->zdx(), _userData[_currentBufferIdx].ptr() + INTRET_OFFSET );
+    (*a)->mov( asmjit::x86::dword_ptr( (*a)->zdx() ), (*a)->zax() );
     a->GenEpilogue( switchMode, 4 );
 
+    auto code = IAsmHelper::Finalize( *a->assembler(), _userCode[_currentBufferIdx].ptr() + size );
+    if (!code)
+        return code.status;
+    if (size > _userCode[_currentBufferIdx].size() || code->size() > _userCode[_currentBufferIdx].size() - size)
+        return STATUS_BUFFER_TOO_SMALL;
+
     // Execute code in newly created thread
-    if (!NT_SUCCESS( status = _userCode[_currentBufferIdx].Write( size, (*a)->getCodeSize(), (*a)->make() ) ))
+    if (!NT_SUCCESS( status = _userCode[_currentBufferIdx].Write( size, code->size(), code->data() ) ))
         return status;
 
     auto thread = _threads.CreateNew( _userCode[_currentBufferIdx].ptr() + size, _userData[_currentBufferIdx].ptr()/*, HideFromDebug*/ );
@@ -177,11 +234,11 @@ NTSTATUS RemoteExec::ExecInAnyThread( PVOID pCode, size_t size, uint64_t& callRe
     if (!_process.core().isWow64())
     {
         const int count = 15;
-        static const asmjit::GpReg regs[] =
+        static const asmjit::x86::Gp regs[] =
         {
-            asmjit::host::rax, asmjit::host::rbx, asmjit::host::rcx, asmjit::host::rdx, asmjit::host::rsi,
-            asmjit::host::rdi, asmjit::host::r8,  asmjit::host::r9,  asmjit::host::r10, asmjit::host::r11,
-            asmjit::host::r12, asmjit::host::r13, asmjit::host::r14, asmjit::host::r15, asmjit::host::rbp
+            asmjit::x86::rax, asmjit::x86::rbx, asmjit::x86::rcx, asmjit::x86::rdx, asmjit::x86::rsi,
+            asmjit::x86::rdi, asmjit::x86::r8,  asmjit::x86::r9,  asmjit::x86::r10, asmjit::x86::r11,
+            asmjit::x86::r12, asmjit::x86::r13, asmjit::x86::r14, asmjit::x86::r15, asmjit::x86::rbp
         };
 
         if (!NT_SUCCESS( status = thd->GetContext( ctx64, CONTEXT64_CONTROL, true ) ))
@@ -195,27 +252,27 @@ NTSTATUS RemoteExec::ExecInAnyThread( PVOID pCode, size_t size, uint64_t& callRe
         // I don't care about FPU, XMM and anything else
         // Stack must be aligned on 16 bytes 
         //
-        (*a)->sub( asmjit::host::rsp, count * sizeof( uint64_t ) );
-        (*a)->pushf(); 
+        (*a)->sub( asmjit::x86::rsp, count * sizeof( uint64_t ) );
+        (*a)->pushfq();
 
         // Save registers
         for (int i = 0; i < count; i++)
-            (*a)->mov( asmjit::Mem( asmjit::host::rsp, i * sizeof( uint64_t ) ), regs[i] );
+            (*a)->mov( asmjit::x86::Mem( asmjit::x86::rsp, i * sizeof( uint64_t ) ), regs[i] );
 
         a->GenCall( _userCode[_currentBufferIdx].ptr(), { _userData[_currentBufferIdx].ptr() } );
         AddReturnWithEvent( *a, mt_mod64, rt_int32, INTRET_OFFSET );
 
         // Restore registers
         for (int i = 0; i < count; i++)
-            (*a)->mov( regs[i], asmjit::Mem( asmjit::host::rsp, i * sizeof( uint64_t ) ) );
+            (*a)->mov( regs[i], asmjit::x86::Mem( asmjit::x86::rsp, i * sizeof( uint64_t ) ) );
 
-        (*a)->popf();
-        (*a)->add( asmjit::host::rsp, count * sizeof( uint64_t ) );
+        (*a)->popfq();
+        (*a)->add( asmjit::x86::rsp, count * sizeof( uint64_t ) );
 
         // jmp [rip]
-        (*a)->dw( '\xFF\x25' );
-        (*a)->dd( 0 );
-        (*a)->dq( ctx64.Rip );
+        (*a)->embed_uint16( '\xFF\x25' );
+        (*a)->embed_uint32( 0 );
+        (*a)->embed_uint64( ctx64.Rip );
     }
     else
     {
@@ -225,21 +282,32 @@ NTSTATUS RemoteExec::ExecInAnyThread( PVOID pCode, size_t size, uint64_t& callRe
             return status;
         }
 
-        (*a)->pusha();
-        (*a)->pushf();
+        (*a)->pushad();
+        (*a)->pushfd();
 
         a->GenCall( _userCode[_currentBufferIdx].ptr(), { _userData[_currentBufferIdx].ptr() } );
-        (*a)->add( asmjit::host::esp, sizeof( uint32_t ) );
+        (*a)->add( asmjit::x86::esp, sizeof( uint32_t ) );
         AddReturnWithEvent( *a, mt_mod32, rt_int32, INTRET_OFFSET );
 
-        (*a)->popf();
-        (*a)->popa();
+        (*a)->popfd();
+        (*a)->popad();
 
         (*a)->push( static_cast<int>(ctx32.Eip) );
         (*a)->ret();
     }
 
-    if (NT_SUCCESS( status = _userCode[_currentBufferIdx].Write( size, (*a)->getCodeSize(), (*a)->make() ) ))
+    auto code = IAsmHelper::Finalize( *a->assembler(), _userCode[_currentBufferIdx].ptr() + size );
+    status = code.status;
+    if (code)
+    {
+        if (size > _userCode[_currentBufferIdx].size() || code->size() > _userCode[_currentBufferIdx].size() - size)
+            status = STATUS_BUFFER_TOO_SMALL;
+        else
+            status = _userCode[_currentBufferIdx].Write( size, code->size(), code->data() );
+    }
+
+    // Finalization and write failures must reach Resume without changing the saved context.
+    if (NT_SUCCESS( status ))
     {
         if (_process.core().isWow64())
         {
@@ -359,7 +427,7 @@ NTSTATUS RemoteExec::CreateRPCEnvironment( WorkerThreadMode mode /*= Worker_None
 call_result_t<DWORD> RemoteExec::CreateWorkerThread()
 {
     auto a = AsmFactory::GetAssembler( _process.core().isWow64() );
-    asmjit::Label l_loop = (*a)->newLabel();
+    asmjit::Label l_loop = (*a)->new_label();
 
     //
     // Create execution thread
@@ -408,8 +476,18 @@ call_result_t<DWORD> RemoteExec::CreateWorkerThread()
         LARGE_INTEGER liDelay = { { 0 } };
         liDelay.QuadPart = -10 * 1000 * 5;
 
-        _workerCode.Write( 0, liDelay );
-        _workerCode.Write( sizeof(LARGE_INTEGER), (*a)->getCodeSize(), (*a)->make() );
+        auto code = IAsmHelper::Finalize( *a->assembler(), _workerCode.ptr() + sizeof( LARGE_INTEGER ) );
+        if (!code)
+            return code.status;
+        if (_workerCode.size() < sizeof( LARGE_INTEGER ) || code->size() > _workerCode.size() - sizeof( LARGE_INTEGER ))
+            return STATUS_BUFFER_TOO_SMALL;
+
+        NTSTATUS status = _workerCode.Write( 0, liDelay );
+        if (!NT_SUCCESS( status ))
+            return status;
+        status = _workerCode.Write( sizeof( LARGE_INTEGER ), code->size(), code->data() );
+        if (!NT_SUCCESS( status ))
+            return status;
 
         auto thd = _threads.CreateNew( _workerCode.ptr() + sizeof( LARGE_INTEGER ), _userData[0].ptr()/*, HideFromDebug*/ );
         if (!thd)
@@ -484,7 +562,7 @@ NTSTATUS RemoteExec::PrepareCallAssembly(
     for (auto& arg : args)
     {
         // Transform 64 bit imm values
-        if (arg.type == AsmVariant::imm && arg.size > sizeof( uint32_t ) && a.assembler()->getArch() == asmjit::kArchX86)
+        if (arg.type == AsmVariant::imm && arg.size > sizeof( uint32_t ) && a.assembler()->arch() == asmjit::Arch::kX86)
         {
             arg.type = AsmVariant::dataStruct;
             arg.buf.resize( arg.size );
@@ -517,15 +595,15 @@ NTSTATUS RemoteExec::PrepareCallAssembly(
     // Retrieve result from XMM0 or ST0
     if (retType == rt_float || retType == rt_double)
     {
-        a->mov( a->zax, _userData[_currentBufferIdx].ptr<size_t>() + RET_OFFSET );
+        a->mov( a->zax(), _userData[_currentBufferIdx].ptr<size_t>() + RET_OFFSET );
 
 #ifdef USE64
         if (retType == rt_double)
-            a->movsd( asmjit::Mem( a->zax, 0 ), asmjit::host::xmm0 );
+            a->movsd( asmjit::x86::Mem( a->zax(), 0 ), asmjit::x86::xmm0 );
         else
-            a->movss( asmjit::Mem( a->zax, 0 ), asmjit::host::xmm0 );
+            a->movss( asmjit::x86::Mem( a->zax(), 0 ), asmjit::x86::xmm0 );
 #else
-        a->fstp( asmjit::Mem( a->zax, 0, retType * sizeof( float ) ) );
+        a->fstp( asmjit::x86::Mem( a->zax(), 0, retType * sizeof( float ) ) );
 #endif
     }
 
@@ -536,29 +614,42 @@ NTSTATUS RemoteExec::PrepareCallAssembly(
 }
 
 /// <summary>
-/// Copy executable code into remote codecave for future execution
+/// Reserve executable code and its wrapper before their execution addresses are fixed
 /// </summary>
-/// <param name="pCode">Code to copy</param>
 /// <param name="size">Code size</param>
 /// <returns>Status</returns>
-NTSTATUS RemoteExec::CopyCode( PVOID pCode, size_t size )
+NTSTATUS RemoteExec::ReserveCode( size_t size )
 {
+    // G02 x64 bounds both wrappers: 51 instructions * 15 bytes + 14 raw bytes < 0x400.
+    constexpr size_t wrapperHeadroom = 0x400;
+    if (size > SIZE_MAX - wrapperHeadroom)
+        return STATUS_INTEGER_OVERFLOW;
+
+    const size_t capacity = size + wrapperHeadroom;
     if (!_userCode[_currentBufferIdx].valid())
     {
-        auto mem = _memory.Allocate( size );
+        auto mem = _memory.Allocate( capacity );
         if (!mem)
             return mem.status;
 
         _userCode[_currentBufferIdx] = std::move( mem.result() );
     }
 
-    // Reallocate for larger code
-    if (size > _userCode[_currentBufferIdx].size())
+    if (capacity > _userCode[_currentBufferIdx].size())
     {
-        auto res = _userCode[_currentBufferIdx].Realloc( size );
+        auto res = _userCode[_currentBufferIdx].Realloc( capacity );
         if (!res)
             return res.status;
     }
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS RemoteExec::CopyCode( PVOID pCode, size_t size )
+{
+    NTSTATUS status = ReserveCode( size );
+    if (!NT_SUCCESS( status ))
+        return status;
 
     return _userCode[_currentBufferIdx].Write( 0, size, pCode );
 }

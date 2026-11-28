@@ -153,13 +153,14 @@ private:
         // Construct jump to thunk
         //
 #ifdef USE64
-        (*jmpToThunk)->mov( asmjit::host::rax, (uint64_t)this->_buf );
-        (*jmpToThunk)->jmp( asmjit::host::rax );
+        (*jmpToThunk)->mov( asmjit::x86::rax, (uint64_t)this->_buf );
+        (*jmpToThunk)->jmp( asmjit::x86::rax );
 
-        this->_origSize = (*jmpToThunk)->getCodeSize();
+        this->_origSize = (*jmpToThunk)->code()->code_size();
 #else
-        (*jmpToThunk)->jmp( (asmjit::Ptr)this->_buf );
-        this->_origSize = (*jmpToThunk)->getCodeSize();
+        if ((*jmpToThunk)->jmp( asmjit::Imm( reinterpret_cast<uintptr_t>(this->_buf) ) ) != asmjit::Error::kOk)
+            return false;
+        this->_origSize = (*jmpToThunk)->code()->code_size();
 #endif
         
         DetourBase::CopyOldCode( (uint8_t*)this->_original );
@@ -167,18 +168,32 @@ private:
         // Construct jump to hook handler
 #ifdef USE64
         // mov gs:[0x28], this
-        (*jmpToHook)->mov( asmjit::host::rax, (uint64_t)this );
-        (*jmpToHook)->mov( asmjit::host::qword_ptr_abs( 0x28 ).setSegment( asmjit::host::gs ), asmjit::host::rax );
+        (*jmpToHook)->mov( asmjit::x86::rax, (uint64_t)this );
+        asmjit::x86::Mem tibPtr = asmjit::x86::qword_ptr_abs( 0x28 );
+        tibPtr.set_segment( asmjit::x86::gs );
+        (*jmpToHook)->mov( tibPtr, asmjit::x86::rax );
 #else
         // mov fs:[0x14], this
-        (*jmpToHook)->mov( asmjit::host::dword_ptr_abs( 0x14 ).setSegment( asmjit::host::fs ) , (uint32_t)this );
+        asmjit::x86::Mem tibPtr = asmjit::x86::dword_ptr_abs( 0x14 );
+        tibPtr.set_segment( asmjit::x86::fs );
+        (*jmpToHook)->mov( tibPtr, (uint32_t)this );
 #endif // USE64
 
-        (*jmpToHook)->jmp( (asmjit::Ptr)&HookHandler<Fn, C>::Handler );
-        (*jmpToHook)->relocCode( this->_buf );
+        if ((*jmpToHook)->jmp( asmjit::Imm( reinterpret_cast<uintptr_t>(&HookHandler<Fn, C>::Handler) ) ) != asmjit::Error::kOk)
+            return false;
 
-        (*jmpToThunk)->setBaseAddress( (uintptr_t)this->_original );
-        auto codeSize = (*jmpToThunk)->relocCode( this->_newCode );
+        // Finalize jmpToHook before jmpToThunk to preserve capture ordinal order; both must succeed before patching _original.
+        auto hookCode = IAsmHelper::Finalize( *jmpToHook->assembler(), reinterpret_cast<uintptr_t>(this->_buf) );
+        if (!hookCode || hookCode->size() > 0x100)
+            return false;
+
+        auto thunkCode = IAsmHelper::Finalize( *jmpToThunk->assembler(), reinterpret_cast<uintptr_t>(this->_original) );
+        if (!thunkCode || thunkCode->size() > 0x100)
+            return false;
+
+        memcpy( this->_buf, hookCode->data(), hookCode->size() );
+        const size_t codeSize = thunkCode->size();
+        memcpy( this->_newCode, thunkCode->data(), codeSize );
 
         DWORD flOld = 0;
         if (!VirtualProtect( this->_original, codeSize, PAGE_EXECUTE_READWRITE, &flOld ))

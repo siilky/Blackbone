@@ -10,13 +10,13 @@ running when a test host crashes (build/<arch>-<preset>/TestResults/**/Sequence.
 
 .EXAMPLE
 ./scripts/build.ps1 -Test
-./scripts/build.ps1 -Arch x64,x86 -Preset static-mt,static-md,dll -Test
+./scripts/build.ps1 -Arch x64,x86 -Preset static-mt,static-md,dll,dll-asmjit -Test
 #>
 param(
     # Target architectures; each one builds in its own developer shell process
     [ValidateSet('x64', 'x86')] [string[]] $Arch = 'x64',
     # CMake presets from src/CMakePresets.json
-    [ValidateSet('static-mt', 'static-md', 'dll')] [string[]] $Preset = 'static-mt',
+    [ValidateSet('static-mt', 'static-md', 'dll', 'dll-asmjit')] [string[]] $Preset = 'static-mt',
     # Build configuration: Release, Debug, or RelWithDebInfo
     [string] $Config = 'Release',
     # Run the native tests after the build

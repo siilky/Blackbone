@@ -179,7 +179,7 @@ NTSTATUS NtLdr::AddStaticTLSEntry( NtLdrEntry& mod, ptr_t tlsPtr )
     _process.remote().AddReturnWithEvent( *a );
     a->GenEpilogue();
 
-    auto status = _process.remote().ExecInWorkerThread( (*a)->make(), (*a)->getCodeSize(), result );
+    auto status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
     if (!NT_SUCCESS( status ))
         return status;
 
@@ -232,7 +232,10 @@ NTSTATUS NtLdr::InsertInvertedFunctionTable( NtLdrEntry& mod )
         _process.remote().AddReturnWithEvent( *a );
         a->GenEpilogue();
 
-        _process.remote().ExecInWorkerThread( (*a)->make(), (*a)->getCodeSize(), result );
+        auto execStatus = _process.remote().ExecInWorkerThread( *a->assembler(), result );
+        if (!NT_SUCCESS( execStatus ))
+            return execStatus;
+
         memory.Read( LdrpInvertedFunctionTable, sizeof( table ), &table );
 
         for (DWORD i = 0; i < table.Count; i++)
@@ -326,7 +329,9 @@ NTSTATUS NtLdr::UnloadTLS( const NtLdrEntry& mod, bool noThread /*= false*/ )
     a->GenEpilogue();
 
     _process.remote().CreateRPCEnvironment( noThread ? Worker_UseExisting : Worker_CreateNew, true );
-    _process.remote().ExecInWorkerThread( (*a)->make(), (*a)->getCodeSize(), result );
+    auto status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
+    if (!NT_SUCCESS( status ))
+        return status;
 
     return STATUS_SUCCESS;
 }
@@ -503,7 +508,12 @@ void NtLdr::InsertTreeNode( ptr_t nodePtr, const NtLdrEntry& mod )
     _process.remote().AddReturnWithEvent( *a, mod.type );
     a->GenEpilogue();
 
-    _process.remote().ExecInWorkerThread( (*a)->make(), (*a)->getCodeSize(), result );
+    auto status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
+    if (!NT_SUCCESS( status ))
+    {
+        BLACKBONE_TRACE( "NtLdr: InsertTreeNode failed, status 0x%08x", status );
+        return;
+    }
 }
 
 /// <summary>
@@ -614,7 +624,7 @@ call_result_t<ptr_t> NtLdr::AllocateInHeap( eModType mt, size_t size )
         a->GenEpilogue();
 
         uint64_t result = 0;
-        status = _process.remote().ExecInWorkerThread( (*a)->make(), (*a)->getCodeSize(), result );
+        status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
         if (NT_SUCCESS( status ))
             return result;
     }
@@ -903,7 +913,12 @@ ptr_t NtLdr::UnlinkTreeNode( const ModuleData& mod, ptr_t ldrEntry, bool noThrea
     a->GenEpilogue();
 
     _process.remote().CreateRPCEnvironment( noThread ? Worker_UseExisting : Worker_CreateNew, true );
-    _process.remote().ExecInWorkerThread( (*a)->make(), (*a)->getCodeSize(), result );
+    auto status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
+    if (!NT_SUCCESS( status ))
+    {
+        BLACKBONE_TRACE( "NtLdr: UnlinkTreeNode failed, status 0x%08x", status );
+        return 0;
+    }
 
     return ldrEntry;
 }

@@ -29,6 +29,12 @@
         "BUILD_SHARED_LIBS": "ON",
         "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL"
       }
+    },
+    {
+      "name": "dll-asmjit",
+      "inherits": "dll",
+      "displayName": "DLL exporting AsmJit, DLL CRT",
+      "cacheVariables": { "BLACKBONE_EXPORT_ASMJIT": "ON" }
     }
   ]
 }

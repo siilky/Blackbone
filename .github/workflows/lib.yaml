@@ -3,6 +3,7 @@ on:
   push:
     paths:
     - '.github/**'
+    - '.gitmodules'
     - 'scripts/**'
     - 'src/**'
     - '!src/BlackBoneDrv/**'
@@ -13,11 +14,13 @@ jobs:
     strategy:
       matrix:
         arch: [x86, x64]
-        preset: [static-mt, static-md, dll]
+        preset: [static-mt, static-md, dll, dll-asmjit]
     runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v1
+        with:
+          submodules: recursive
       - name: Build and test
         shell: pwsh
         run: ./scripts/build.ps1 -Arch ${{ matrix.arch }} -Preset ${{ matrix.preset }} -Test
