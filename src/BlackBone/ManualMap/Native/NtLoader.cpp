@@ -602,45 +602,35 @@ ULONG NtLdr::HashString( const std::wstring& str )
 }
 
 /// <summary>
-/// Allocate memory from heap if possible
+/// Allocate memory from the target's process heap
 /// </summary>
-/// <param name="size">Module type</param>
+/// <param name="mt">Module type</param>
 /// <param name="size">Size to allocate</param>
 /// <returns>Allocated address</returns>
 call_result_t<ptr_t> NtLdr::AllocateInHeap( eModType mt, size_t size )
 {
-    NTSTATUS status = STATUS_SUCCESS;
+    // The allocation runs in the worker thread, as the module tree insertion does; its failure
+    // must reach CreateNTReference so that a reference is not reported without that insertion
     auto RtlAllocateHeap = _process.modules().GetNtdllExport( "RtlAllocateHeap", mt );
-    if (_LdrHeapBase && RtlAllocateHeap)
-    {
-        auto a = AsmFactory::GetAssembler( mt );
+    if (!_LdrHeapBase || !RtlAllocateHeap)
+        return STATUS_ORDINAL_NOT_FOUND;
 
-        //
-        // HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
-        //
-        a->GenPrologue();
-        a->GenCall( RtlAllocateHeap->procAddress, { _LdrHeapBase, HEAP_ZERO_MEMORY, size } );
-        _process.remote().AddReturnWithEvent( (*a), mt );
-        a->GenEpilogue();
+    auto a = AsmFactory::GetAssembler( mt );
 
-        uint64_t result = 0;
-        status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
-        if (NT_SUCCESS( status ))
-            return result;
-    }
-    else
-        status = STATUS_ORDINAL_NOT_FOUND;
+    //
+    // HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
+    //
+    a->GenPrologue();
+    a->GenCall( RtlAllocateHeap->procAddress, { _LdrHeapBase, HEAP_ZERO_MEMORY, size } );
+    _process.remote().AddReturnWithEvent( (*a), mt );
+    a->GenEpilogue();
 
+    uint64_t result = 0;
+    NTSTATUS status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
     if (!NT_SUCCESS( status ))
-    {
-        auto mem = _process.memory().Allocate( size, PAGE_READWRITE, 0, false );
-        if (!mem)
-            return mem.status;
+        return status;
 
-        return mem->ptr();
-    }
-
-    return STATUS_ILLEGAL_FUNCTION;
+    return result;
 }
 
 /// <summary>

@@ -216,6 +216,23 @@ namespace Testing
             AssertEx::AreEqual( STATUS_INVALID_PARAMETER, _proc.remote().ExecInAnyThread( code, sizeof( code ), result, thread ) );
         }
 
+        TEST_METHOD( LdrReferenceWithoutEnvironment )
+        {
+            // The loader heap allocation and the module tree insertion both run in the worker thread
+            NtLdrEntry entry;
+            entry.baseAddress = 0x10000;
+            entry.name = L"unused.dll";
+            entry.fullPath = L"C:\\unused.dll";
+            entry.size = 0x1000;
+            entry.type = sizeof( void* ) == sizeof( uint64_t ) ? mt_mod64 : mt_mod32;
+            entry.ldrPtr = 0;
+            entry.manual = true;
+            entry.flags = Ldr_ModList;
+
+            AssertEx::IsFalse( _proc.nativeLdr().CreateNTReference( entry ) );
+            AssertEx::IsZero( entry.ldrPtr );
+        }
+
     private:
         Process _proc;
     };

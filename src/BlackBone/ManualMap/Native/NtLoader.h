@@ -159,9 +159,9 @@ private:
     ULONG HashString( const std::wstring& str );
 
     /// <summary>
-    /// Allocate memory from heap if possible
+    /// Allocate memory from the target's process heap
     /// </summary>
-    /// <param name="size">Module type</param>
+    /// <param name="mt">Module type</param>
     /// <param name="size">Size to allocate</param>
     /// <returns>Allocated address</returns>
     call_result_t<ptr_t> AllocateInHeap( eModType mt, size_t size );

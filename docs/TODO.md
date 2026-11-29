@@ -16,9 +16,9 @@
 
 - **Problem**: `NtLdr::InsertInvertedFunctionTable`, `NtLdr::UnloadTLS`, `NtLdr::UnlinkTreeNode` and `MExcept::RemoveVEH` return the failure of their `RemoteExec::ExecInWorkerThread` call, but two gaps remain:
   - `NtLdr::UnloadTLS` and `NtLdr::UnlinkTreeNode` create their own RPC environment implicitly and ignore the status of that creation; `UnlinkTreeNode` reports any failure only as a null entry, so `NtLdr::Unlink` (reached from `ProcessModules::Unlink`) returns `false` without the cause;
-  - `NtLdr::InsertTreeNode` returns `void` and only traces a failed call, so `Process::nativeLdr().CreateNTReference()` for a new image without the environment `MMap` creates allocates the loader entry through the `AllocateInHeap` fallback, drops the failed tree insertion, and returns `true`.
-- **Action**: propagate the `InsertTreeNode` failure to `CreateNTReference`, keeping the `AllocateInHeap` fallback. Following [ADR 0001](adr/0001-process-binds-one-target.md), rule 3, a call without the environment it needs reports `STATUS_INVALID_PARAMETER` rather than creating one implicitly.
-- **Done when**: each such call path returns its failure status; covered by a test that calls `CreateNTReference` for a new image without an environment.
+  - `NtLdr::InsertTreeNode` returns `void` and only traces a failure, so `Process::nativeLdr().CreateNTReference()` returns `true` when the module tree insertion fails although the loader entry was allocated: when the `RtlRbInsertNodeEx` call fails, `LdrpModuleIndexBase` cannot be read, or the `RtlRbInsertNodeEx` export is not found. Without any environment, `CreateNTReference` already fails earlier, at the loader-heap allocation.
+- **Action**: propagate the `InsertTreeNode` failure to `CreateNTReference`. Following [ADR 0001](adr/0001-process-binds-one-target.md), rule 3, a call without the environment it needs reports `STATUS_INVALID_PARAMETER` rather than creating one implicitly.
+- **Done when**: each such call path returns its failure status; covered by tests for `UnloadTLS` and `Unlink` without an environment and for a failed tree insertion in `CreateNTReference`.
 
 ## Keep one exception handler per mapped image in `MExcept`
 
