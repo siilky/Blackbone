@@ -53,7 +53,7 @@ public:
         /// <param name="ptr">Memory address</param>
         /// <param name="size">Block size</param>
         /// <param name="prot">Memory protection</param>
-        /// <param name="own">true if caller will be responsible for block deallocation</param>
+        /// <param name="own">true if the destructor frees the block; false if the caller frees it explicitly</param>
         MemBlockImpl( class ProcessMemory* mem, ptr_t ptr, size_t size, DWORD prot, bool own = true, bool physical = false );
 
         ~MemBlockImpl()
@@ -88,7 +88,7 @@ public:
     /// </summary>
     /// <param name="mem">Process memory routines</param>
     /// <param name="ptr">Memory address</param>
-    /// <param name="own">true if caller will be responsible for block deallocation</param>
+    /// <param name="own">true if the destructor frees the block; false if the caller frees it explicitly</param>
     BLACKBONE_API MemBlock( class ProcessMemory* mem, ptr_t ptr, bool own = true );
 
     /// <summary>
@@ -98,7 +98,7 @@ public:
     /// <param name="ptr">Memory address</param>
     /// <param name="size">Block size</param>
     /// <param name="prot">Memory protection</param>
-    /// <param name="own">true if caller will be responsible for block deallocation</param>
+    /// <param name="own">true if the destructor frees the block; false if the caller frees it explicitly</param>
     BLACKBONE_API MemBlock( class ProcessMemory* mem, ptr_t ptr, size_t size, DWORD prot, bool own = true, bool physical = false );
 
     /// <summary>
