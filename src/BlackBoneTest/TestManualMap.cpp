@@ -70,6 +70,28 @@ namespace Testing
             MapFromMemory( GetTestHelperHost64(), GetTestHelperDll64() );
         }
 
+        // A stable, unpatched prefix of MExcept::_handler64: the CreateVEH stub only rewrites the
+        // 0xDEADBEEF... module-table placeholders that come after it, so this run is a reliable
+        // signature of a registered x64 vectored handler in the target. The 0x63 0x73 0x6D 0xE0
+        // bytes are the 'msc'|0xE0000000 exception-code compare, which makes the run distinctive.
+        TEST_METHOD( OneHandlerPerMMap64 )
+        {
+            OneVEHPerMMap( GetTestHelperHost64(), GetTestHelperDll64(), {
+                0x48, 0x83, 0xEC, 0x08, 0x48, 0x8B, 0x01, 0x4C, 0x8B, 0xD9, 0x81, 0x38, 0x63, 0x73, 0x6D, 0xE0,
+                0x0F, 0x85, 0x7C, 0x00, 0x00, 0x00, 0x48, 0x89, 0x1C, 0x24, 0x45, 0x33, 0xC9
+            } );
+        }
+
+        // A stable, unpatched run from MExcept::_handler32 (the two fs-segment reads and the PEB
+        // access), located past the 0xDEADDA7A / 0xDEADC0D2 placeholders the stub rewrites.
+        TEST_METHOD( OneHandlerPerMMap32 )
+        {
+            OneVEHPerMMap( GetTestHelperHost32(), GetTestHelperDll32(), {
+                0x64, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x64, 0x8B, 0x0D, 0x30, 0x00, 0x00, 0x00,
+                0x89, 0x5D, 0xF8, 0x8B, 0x81, 0xA4, 0x00, 0x00, 0x00, 0x83, 0xF8, 0x06
+            } );
+        }
+
     private:
         void MapFromFile( const std::wstring& hostPath, const std::wstring& dllPath )
         {
@@ -118,6 +140,51 @@ namespace Testing
             AssertEx::NtSuccess( g_loadData.status );
 
             ValidateDllLoad( g_loadData.result() );
+        }
+
+        // Map the same image twice as two independent top-level images on one MMap (ForceRemap
+        // skips the already-mapped check). Each would register the vectored handler on its own (x86
+        // always; x64 only when inverted-function-table insertion fails), so the fix must leave at
+        // most one shared handler and none after unmap. The handler code is the only copy of
+        // 'handlerSig' in the target, so counting it counts the registered handlers.
+        // If this build gives the images exception support without a VEH (an x64 image whose
+        // inverted-function-table insertion succeeds registers none), the scan finds zero, which the
+        // "at most one" assertion still accepts; the fix is then exercised only on the x86 target.
+        void OneVEHPerMMap( const std::wstring& hostPath, const std::wstring& dllPath, std::vector<uint8_t> handlerSig )
+        {
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( hostPath, true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+
+            auto first = proc.mmap().MapImage( dllPath, ManualImports | ForceRemap, &MapCallback );
+            AssertEx::NtSuccess( first.status );
+            AssertEx::IsNotNull( first.result().get(), L"First mapped image" );
+
+            auto second = proc.mmap().MapImage( dllPath, ManualImports | ForceRemap, &MapCallback );
+            AssertEx::NtSuccess( second.status );
+            AssertEx::IsNotNull( second.result().get(), L"Second mapped image" );
+
+            PatternSearch sig( handlerSig );
+            std::vector<ptr_t> hits;
+            sig.SearchRemoteWhole( proc, false, 0, hits );
+
+            // At most one shared handler for the whole MMap, no matter how many images need it.
+            // Zero means this build gave the images exception support without a VEH (an x64 image
+            // whose inverted-function-table insertion succeeds registers none); the invariant holds
+            // either way. The buggy per-image registration leaves two here.
+            Logger::WriteMessage( (L"VEH handlers found while two images are mapped: "
+                + std::to_wstring( hits.size() ) + L"\n").c_str() );
+            std::wstring mapped = L"at most one shared VEH handler while mapped, found "
+                + std::to_wstring( hits.size() );
+            AssertEx::IsTrue( hits.size() <= 1, mapped.c_str() );
+
+            AssertEx::NtSuccess( proc.mmap().UnmapAllModules() );
+
+            hits.clear();
+            sig.SearchRemoteWhole( proc, false, 0, hits );
+            std::wstring unmapped = L"no VEH handler left registered after unmap, found "
+                + std::to_wstring( hits.size() );
+            AssertEx::IsTrue( hits.empty(), unmapped.c_str() );
         }
 
         void ValidateDllLoad( const DllLoadData& data )

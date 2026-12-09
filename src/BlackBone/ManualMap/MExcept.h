@@ -48,23 +48,26 @@ public:
     BLACKBONE_API NTSTATUS CreateVEH( class Process& proc, ModuleData& mod, bool partial );
 
     /// <summary>
-    /// Removes VEH from target process
+    /// Removes the shared VEH from the target process.
+    /// Call once, after every image that relied on the handler has detached.
     /// </summary>
     /// <param name="proc">Target process</param>
-    /// <param name="partial">Partial exception support</param>
-    /// <param name="mt">Module type</param>
     /// <returns>Status code</returns>
-    BLACKBONE_API NTSTATUS RemoveVEH( class Process& proc, bool partial, eModType mt );
+    BLACKBONE_API NTSTATUS RemoveVEH( class Process& proc );
 
     /// <summary>
-    /// Reset data
+    /// Drop one image's entry from the x64 module table the handler dispatches through, so a
+    /// freed image is no longer matched. No-op when no x64 module table exists (x86, or no x64
+    /// image needed the handler).
     /// </summary>
-    BLACKBONE_API void reset() { _pModTable.Free(); }
+    /// <param name="base">Image base address</param>
+    BLACKBONE_API void DropModuleTableEntry( ptr_t base );
 
 private:
     MemBlock _pVEHCode;    // VEH function codecave
     MemBlock _pModTable;   // x64 module address range table
     uint64_t _hVEH = 0;    // VEH handle
+    eModType _handlerType = mt_unknown; // Bitness of the registered handler, used to remove it
 
     static uint8_t _handler32[];
     static uint8_t _handler64[];

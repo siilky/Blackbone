@@ -239,6 +239,13 @@ NTSTATUS MExcept::CreateVEH( Process& proc, ModuleData& mod, bool partial )
     if (partial)
         return STATUS_SUCCESS;
 
+    // One shared handler per MMap. The x86 handler is image-independent and the x64 handler
+    // dispatches through the shared module table, so a handler registered for an earlier image
+    // already covers this one. A second registration would leak the earlier codecave and leave
+    // its handler behind on unmap.
+    if (_hVEH != 0)
+        return STATUS_SUCCESS;
+
     // VEH codecave. Unowned, like the module table: mapped images keep running in the target
     // after the Process is destroyed and still need their handler
     auto mem = proc.memory().Allocate( 0x2000, PAGE_EXECUTE_READWRITE, 0, false );
@@ -358,6 +365,7 @@ NTSTATUS MExcept::CreateVEH( Process& proc, ModuleData& mod, bool partial )
     if (result != 0)
     {
         _hVEH = result;
+        _handlerType = mod.type;
         return STATUS_SUCCESS;
     }
     else
@@ -368,19 +376,27 @@ NTSTATUS MExcept::CreateVEH( Process& proc, ModuleData& mod, bool partial )
 }
 
 /// <summary>
-/// Removes VEH from target process
+/// Removes the shared VEH from the target process.
+/// Call once, after every image that relied on the handler has detached.
 /// </summary>
 /// <param name="proc">Target process</param>
-/// <param name="partial">Partial exception support</param>
-/// <param name="mt">Module type</param>
 /// <returns>Status code</returns>
-NTSTATUS MExcept::RemoveVEH( Process& proc, bool partial, eModType mt )
-{  
-    auto a = AsmFactory::GetAssembler( mt );
+NTSTATUS MExcept::RemoveVEH( Process& proc )
+{
+    // One shared handler per MMap; nothing to unregister if no image needed it. A partial x64 image
+    // can still have allocated the module table without any handler, so free it here: the own=false
+    // block is otherwise reclaimed only through this orderly teardown.
+    if (_hVEH == 0)
+    {
+        _pModTable.Free();
+        return STATUS_SUCCESS;
+    }
+
+    auto a = AsmFactory::GetAssembler( _handlerType );
     uint64_t result = 0;
 
     auto& mods = proc.modules();
-    auto pRemoveHandler = mods.GetNtdllExport( "RtlRemoveVectoredExceptionHandler", mt );
+    auto pRemoveHandler = mods.GetNtdllExport( "RtlRemoveVectoredExceptionHandler", _handlerType );
     if (!pRemoveHandler)
         return pRemoveHandler.status;
 
@@ -389,23 +405,55 @@ NTSTATUS MExcept::RemoveVEH( Process& proc, bool partial, eModType mt )
     // RemoveVectoredExceptionHandler(pHandler);
     a->GenCall( pRemoveHandler->procAddress, { _hVEH } );
 
-    proc.remote().AddReturnWithEvent( *a );
+    proc.remote().AddReturnWithEvent( *a, _handlerType );
     a->GenEpilogue();
 
-    // Destroy table and handler
-    if (!partial)
-    {
-        NTSTATUS status = proc.remote().ExecInWorkerThread( *a->assembler(), result );
-        if (!NT_SUCCESS( status ))
-            return status;
+    NTSTATUS status = proc.remote().ExecInWorkerThread( *a->assembler(), result );
+    if (!NT_SUCCESS( status ))
+        return status;
 
-        _pVEHCode.Free();
-        _hVEH = 0;
+    // Free the codecave and table only once the handler is actually unregistered. A timed-out
+    // worker reports STATUS_TIMEOUT, which is itself NT_SUCCESS, and RtlRemoveVectoredExceptionHandler
+    // returns zero on failure; freeing on either would leave a registered handler over freed memory.
+    if (result == 0)
+        return STATUS_UNSUCCESSFUL;
 
-        _pModTable.Free();
-    }        
+    _pVEHCode.Free();
+    _hVEH = 0;
+    _handlerType = mt_unknown;
+
+    _pModTable.Free();
 
     return STATUS_SUCCESS;
+}
+
+
+/// <summary>
+/// Drop one image's entry from the x64 module table the handler dispatches through, so a
+/// freed image is no longer matched. No-op when no x64 module table exists.
+/// </summary>
+/// <param name="base">Image base address</param>
+void MExcept::DropModuleTableEntry( ptr_t base )
+{
+    if (!_pModTable.valid())
+        return;
+
+    ModuleTable table = { };
+    _pModTable.Read( 0, table );
+
+    for (ptr_t i = 0; i < table.count; i++)
+    {
+        if (table.entry[i].base == base)
+        {
+            // Compact by moving the last entry into the hole; order does not matter to the handler.
+            table.entry[i] = table.entry[table.count - 1];
+            table.entry[table.count - 1] = { };
+            table.count--;
+
+            _pModTable.Write( 0, table );
+            return;
+        }
+    }
 }
 
 }

@@ -491,9 +491,10 @@ call_result_t<ModuleDataPtr> MMap::FindOrMapModule(
     {
         BLACKBONE_TRACE( L"ManualMap: Failed to initialize static TLS for image %ls, status 0x%X", ldrEntry.name.c_str(), status );
 
-        // The image is dropped, so its exception registration must not outlive it: the
-        // handler would keep using the module table that MExcept::reset frees later.
-        // Needs peImage, so it runs before Release; the TLS status is the one reported.
+        // InitStaticTLS failed: drop this image. DisableExceptions removes its per-image exception
+        // function table and its module-table entry. The shared VEH stays registered over its
+        // own=false table, so images mapped earlier keep working; an orderly UnmapAllModules removes
+        // it. The TLS status is the one reported.
         if (!(flags & NoExceptions))
             DisableExceptions( pImage );
 
@@ -536,7 +537,7 @@ NTSTATUS MMap::UnmapAllModules()
         // Call main
         RunModuleInitializers( pImage, DLL_PROCESS_DETACH );
 
-        // Remove VEH
+        // Drop this image's per-image exception function table; the shared VEH outlives the loop
         if (!(pImage->flags & NoExceptions))
             DisableExceptions( pImage );
 
@@ -557,6 +558,11 @@ NTSTATUS MMap::UnmapAllModules()
         // Remove reference from local modules list
         _process.modules().RemoveManualModule( pImage->ldrEntry.name, pImage->peImage.mType() );
     }
+
+    // Every image has detached with the shared handler still registered. Remove it once now, while
+    // the worker is up, before Cleanup. The codecave and table are own=false, so only this orderly
+    // teardown frees them; a failed MapImage leaves them for the images that stayed mapped.
+    _expMgr.RemoveVEH( _process );
 
     Cleanup();
     return result;
@@ -1045,10 +1051,16 @@ NTSTATUS MMap::EnableExceptions( ImageContextPtr pImage )
 NTSTATUS MMap::DisableExceptions( ImageContextPtr pImage )
 {
     BLACKBONE_TRACE( L"ManualMap: Disabling exception support for image '%ls'", pImage->ldrEntry.name.c_str() );
-    bool partial = false;
 
+    // Per-image teardown only: drop the x64 RtlAddFunctionTable fallback registered for this
+    // image. The shared VEH is image-independent and is removed once in UnmapAllModules, after
+    // every image has detached, so it is not touched here.
     if (pImage->ldrEntry.type == mt_mod64)
     {
+        // Remove this image from the shared module table before its memory is freed, so the
+        // handler never dispatches through a freed range.
+        _expMgr.DropModuleTableEntry( pImage->ldrEntry.baseAddress );
+
         if (!pImage->pExpTableAddr)
             return STATUS_NOT_FOUND;
 
@@ -1061,7 +1073,7 @@ NTSTATUS MMap::DisableExceptions( ImageContextPtr pImage )
 
         a->GenPrologue();
         // RtlDeleteFunctionTable(pExpTable);
-        a->GenCall(pRemoveTable->procAddress, { pImage->pExpTableAddr } );
+        a->GenCall( pRemoveTable->procAddress, { pImage->pExpTableAddr } );
         _process.remote().AddReturnWithEvent( *a );
         a->GenEpilogue();
 
@@ -1070,8 +1082,7 @@ NTSTATUS MMap::DisableExceptions( ImageContextPtr pImage )
             return status;
     }
 
-    partial = (pImage->flags & PartialExcept) != 0;
-    return _expMgr.RemoveVEH( _process, partial, pImage->peImage.mType() );
+    return STATUS_SUCCESS;
 }
 
 /// <summary>
@@ -1581,8 +1592,10 @@ NTSTATUS MMap::AllocateInHighMem( MemBlock& imageMem, size_t size )
 /// <returns></returns>
 void MMap::Cleanup()
 {
+    // The shared VEH is torn down by RemoveVEH in UnmapAllModules, not here: its codecave and
+    // module table are own=false, so a failed MapImage (which also reaches Cleanup) must leave them
+    // and the registration in place for images that stayed mapped.
     reset();
-    _expMgr.reset();
     _process.remote().reset();
 }
 
