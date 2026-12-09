@@ -13,6 +13,15 @@ $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 
 The activation prints `'vswhere.exe' is not recognized`; that line is harmless. A second activation in the same process keeps the first architecture, so the preset would configure the wrong build directory: use a new process per architecture, as the script does.
 
+The script reconfigures its preset and builds every target. To iterate in a tree it has already configured, activate the shell for that architecture and build one target (`BlackBone`, `BlackBoneTest`, `Samples`, `MinimalSample`, `SymbolCatalogGen`), then run the matching tests with the script's VSTest filter syntax:
+
+```powershell
+cmake --build build/x64-static-mt --config Release --target BlackBoneTest
+vstest.console.exe build/x64-static-mt/Release/BlackBoneTest.dll /TestCaseFilter:"Name=AttachOnce"
+```
+
+This keeps the cached configuration, so a changed CMake option or preset setting still needs the script.
+
 Run one build at a time per build directory: a build rewrites `build/<arch>-<preset>/`, and a test run loads the DLLs from it. Different architectures and presets use separate directories, but all of them compile the same checkout: while a temporary source edit is in place, such as a red-proof variant or an instrumentation patch, every build from that checkout picks it up, so run no other build until the edit is reverted. Run one VSTest process at a time on the machine, whatever its build directory: tests share fixed paths under `%TEMP%` (the `Symbols` stores, for example), so concurrent runs fail each other. Run each build or test as one call whose timeout covers it.
 
 The `Symbols` tests require the fingerprint catalog ([ADR 0004](../adr/0004-ntdll-fingerprint-catalog.md)) to cover the installed x86 and x64 `ntdll.dll` and matching PDBs for them; after a Windows update, [regenerate the catalog](#regenerate-the-symbol-catalog) before treating a `SymbolsMatch` failure as a code defect. The test module allows the network once ([ADR 0003](../adr/0003-symbols-network-on-request.md)), so the default search downloads the PDBs from Microsoft's symbol server into `%TEMP%\Symbols`; an explicit `_NT_SYMBOL_PATH` selects the symbol search environment instead. The library passes the current `_NT_SYMBOL_PATH` to DIA explicitly, but DIA also searches the value the process started with, so changing the variable in a test adds stores to the search without removing the original ones. A PDB-loading failure fails `SymbolsMatch`, which names each missing symbol, so check symbol access before attributing a mapping failure to the code. Symbol compatibility must be checked against the installed `ntdll` files, whose version can differ from the OS build.

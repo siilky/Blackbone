@@ -4,7 +4,7 @@
 
 - `src/BlackBone/` contains the C++ user-mode library, organized by process, memory, RPC, hooks, PE mapping, and symbols.
 - `src/BlackBoneDrv/` contains the C kernel driver and its separate solution.
-- `src/BlackBoneTest/` contains native C++ tests; `Testing/` supplies prebuilt helper executables and DLLs.
+- `src/BlackBoneTest/` contains native C++ tests; `Testing/` supplies prebuilt helper executables and DLLs; the repository has no sources for them, so tests cannot change their behavior.
 - `src/Samples/` demonstrates library usage; its `MinimalSample` target only attaches and reads memory, so its linked size is the library's fixed cost for any consumer. `src/PythonicBlackBone/` contains a ctypes-based Python wrapper and a manual memory-access example.
 - `src/SymbolCatalogGen/` generates the committed ntdll fingerprint catalog `src/BlackBone/Symbols/SymbolCatalogData.cpp` ([ADR 0004](docs/adr/0004-ntdll-fingerprint-catalog.md)); it builds only in the static presets.
 - `src/3rd_party/` holds bundled dependencies. `.github/workflows/` defines library/test and driver builds. `scripts/` holds build tooling. Generated library outputs belong under `build/`.
@@ -42,7 +42,7 @@ Use Microsoft’s C++ Unit Test Framework: add `Test<Feature>.cpp` files with `T
 
 ## Commit & Pull Request Guidelines
 
-Commit directly to `master`; create a branch only when the user asks for one. History uses short, descriptive subjects without a mandatory prefix. Prefer action-oriented messages such as `Fix remote execution across WOW64`. Keep changes focused. In PRs, explain the behavior change, link relevant issues, and report tested architectures/configurations and any skipped checks.
+Commit directly to `master`; create a branch only when the user asks for one. History uses short, descriptive subjects without a mandatory prefix. Prefer action-oriented messages such as `Fix remote execution across WOW64`. A commit body describes what changed and why; measurements such as binary sizes, byte deltas, and timings stay out of it, and a short line naming the tested configurations is enough. Keep changes focused. In PRs, explain the behavior change, link relevant issues, and report tested architectures/configurations and any skipped checks.
 
 ## Documentation
 
