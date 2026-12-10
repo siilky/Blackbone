@@ -19,6 +19,8 @@ struct SymbolData
     uint32_t LdrpInvertedFunctionTable64 = 0;       // LdrpInvertedFunctionTable
     uint32_t RtlInsertInvertedFunctionTable32 = 0;  // RtlInsertInvertedFunctionTable
     uint32_t RtlInsertInvertedFunctionTable64 = 0;  // RtlInsertInvertedFunctionTable
+    uint32_t RtlRemoveInvertedFunctionTable32 = 0;  // RtlRemoveInvertedFunctionTable
+    uint32_t RtlRemoveInvertedFunctionTable64 = 0;  // RtlRemoveInvertedFunctionTable
     uint32_t LdrpReleaseTlsEntry32 = 0;             // LdrpReleaseTlsEntry
     uint32_t LdrpReleaseTlsEntry64 = 0;             // LdrpReleaseTlsEntry
     uint32_t LdrProtectMrdata = 0;                  // LdrProtectMrdata, x86 only

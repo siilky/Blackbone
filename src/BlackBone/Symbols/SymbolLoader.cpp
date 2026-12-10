@@ -29,6 +29,8 @@ static const SymbolField s_fields[] =
       &SymbolData::LdrpInvertedFunctionTable32, &SymbolData::LdrpInvertedFunctionTable64 },
     { CatalogSymbol::RtlInsertInvertedFunctionTable, L"RtlInsertInvertedFunctionTable", nullptr,
       &SymbolData::RtlInsertInvertedFunctionTable32, &SymbolData::RtlInsertInvertedFunctionTable64 },
+    { CatalogSymbol::RtlRemoveInvertedFunctionTable, L"RtlRemoveInvertedFunctionTable", nullptr,
+      &SymbolData::RtlRemoveInvertedFunctionTable32, &SymbolData::RtlRemoveInvertedFunctionTable64 },
     { CatalogSymbol::LdrpReleaseTlsEntry, L"LdrpReleaseTlsEntry", nullptr, &SymbolData::LdrpReleaseTlsEntry32, &SymbolData::LdrpReleaseTlsEntry64 },
     { CatalogSymbol::LdrProtectMrdata, L"LdrProtectMrdata", nullptr, &SymbolData::LdrProtectMrdata, nullptr },
 };

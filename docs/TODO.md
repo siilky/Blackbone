@@ -3,7 +3,6 @@
 - [Verify the activation context path for x64 images in WOW64 targets](#verify-the-activation-context-path-for-x64-images-in-wow64-targets)
 - [Verify and fix the CLR stub ABI in `ProcessModules::InjectPureIL`](#verify-and-fix-the-clr-stub-abi-in-processmodulesinjectpureil)
 - [Report missing RPC environments in `NtLdr`](#report-missing-rpc-environments-in-ntldr)
-- [Remove manually mapped images from the inverted function table](#remove-manually-mapped-images-from-the-inverted-function-table)
 - [Keep earlier mapped images when a later `MapImage` fails](#keep-earlier-mapped-images-when-a-later-mapimage-fails)
 - [Support current Windows builds in the driver](#support-current-windows-builds-in-the-driver)
 - [Cover native 32-bit Windows in the ntdll fingerprint catalog](#cover-native-32-bit-windows-in-the-ntdll-fingerprint-catalog)
@@ -34,12 +33,6 @@
   - `MMap::UnmapAllModules` discards the status of `RunModuleInitializers( ..., DLL_PROCESS_DETACH )`; a detach that fails to execute still lets unmap free the image and, at the end, remove the shared handler, so a module can be torn down without its detach running.
 - **Action**: propagate the `InsertTreeNode` failure to `CreateNTReference`; have `RemoveVEH` check the `RtlRemoveVectoredExceptionHandler` result before freeing the handler and `Cleanup` honor its status; surface a failed `DLL_PROCESS_DETACH` from `UnmapAllModules`. Following [ADR 0001](adr/0001-process-binds-one-target.md), rule 3, a call without the environment it needs reports `STATUS_INVALID_PARAMETER` rather than creating one implicitly.
 - **Done when**: each such call path returns its failure status; a `RemoveVEH` whose removal did not run keeps the handler allocation and reports the failure through `Cleanup`, and `UnmapAllModules` reports a failed detach; covered by tests for `UnloadTLS` and `Unlink` without an environment and for a failed tree insertion in `CreateNTReference`.
-
-## Remove manually mapped images from the inverted function table
-
-- **Problem**: `NtLdr::InsertInvertedFunctionTable` adds mapped images that get exception support to the target's `LdrpInvertedFunctionTable(s)` through `RtlInsertInvertedFunctionTable`, for x86 and x64 images; when insertion fails for an x64 image, `MMap` falls back to `RtlAddFunctionTable`. Nothing removes an inverted-table entry: `MMap::DisableExceptions`, called on `UnmapAllModules` (which ignores its status) and when static TLS initialization fails after exceptions were enabled, deletes only the per-image `RtlAddFunctionTable` registration and on x64 returns `STATUS_NOT_FOUND` when the image went into the inverted table instead. The shared vectored handler is removed separately, once per `MMap`, by `MExcept::RemoveVEH` in `UnmapAllModules`. The stale entry describes freed memory, so an exception raised later at an address reused in that range would be dispatched with the unmapped image's exception data, and the entry keeps occupying one of the table's `MaxCount` slots; both consequences follow from the table's role and were not observed.
-- **Action**: remove the entry when the image is unmapped or its mapping fails after insertion. `InsertInvertedFunctionTable` can fail after the entry is already inserted (while it builds the synthetic exception directory), so decide removal by whether the table lists the image, not by the insertion status. Use an ntdll removal routine resolved through the ntdll symbol sources like the insertion routine, with the same bitness handling and statuses; the current symbol set has no removal routine. Recent ntdll PDBs name it `RtlxRemoveInvertedFunctionTable` (with `RtlpRemoveInvertedFunctionTableEntry` below it), so confirm the name and calling convention for each supported build.
-- **Done when**: after mapping and unmapping an image with exception support, the target's inverted function table no longer lists it, on x86 and x64 targets from both host architectures; covered by a test.
 
 ## Keep earlier mapped images when a later `MapImage` fails
 

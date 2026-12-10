@@ -1,4 +1,5 @@
 #include "Common.h"
+#include <BlackBone/Include/Win8Specific.h>
 
 namespace Testing
 {
@@ -90,6 +91,64 @@ namespace Testing
                 0x64, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x64, 0x8B, 0x0D, 0x30, 0x00, 0x00, 0x00,
                 0x89, 0x5D, 0xF8, 0x8B, 0x81, 0xA4, 0x00, 0x00, 0x00, 0x83, 0xF8, 0x06
             } );
+        }
+
+        TEST_METHOD( InvertedTableRemovedOnUnmap32 )
+        {
+            InvertedTableRemovedOnUnmap( GetTestHelperHost32(), GetTestHelperDll32(), mt_mod32 );
+        }
+
+        TEST_METHOD( InvertedTableRemovedOnUnmap64 )
+        {
+            InvertedTableRemovedOnUnmap( GetTestHelperHost64(), GetTestHelperDll64(), mt_mod64 );
+        }
+
+        TEST_METHOD( InvertedTableRemovedOnFailedMap32 )
+        {
+            InvertedTableRemovedOnFailedMap( GetTestHelperHost32(), GetTestHelperDll32(), mt_mod32 );
+        }
+
+        TEST_METHOD( InvertedTableRemovedOnFailedMap64 )
+        {
+            InvertedTableRemovedOnFailedMap( GetTestHelperHost64(), GetTestHelperDll64(), mt_mod64 );
+        }
+
+        TEST_METHOD( InvertedTableRemovedNoSeh32 )
+        {
+            auto [buf, size] = GetFileData( GetTestHelperDll32() );
+            AssertEx::IsNotZero( size );
+
+            const auto dos = reinterpret_cast<PIMAGE_DOS_HEADER>(buf.get());
+            const auto nt = reinterpret_cast<PIMAGE_NT_HEADERS32>(buf.get() + dos->e_lfanew);
+            nt->OptionalHeader.DllCharacteristics |= IMAGE_DLLCHARACTERISTICS_NO_SEH;
+            const uint32_t headersSize = nt->OptionalHeader.SizeOfHeaders;
+            const uint32_t imageSize = nt->OptionalHeader.SizeOfImage;
+
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( GetTestHelperHost32(), true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+            AssertEx::NtSuccess( proc.remote().CreateRPCEnvironment( Worker_CreateNew, true ) );
+
+            auto img = proc.memory().Allocate( imageSize, PAGE_READWRITE );
+            AssertEx::NtSuccess( img.status );
+            AssertEx::NtSuccess( img->Write( 0, headersSize, buf.get() ) );
+
+            NtLdrEntry entry = { };
+            entry.baseAddress = img->ptr();
+            entry.size = imageSize;
+            entry.type = mt_mod32;
+
+            AssertEx::NtSuccess( proc.nativeLdr().InsertInvertedFunctionTable( entry ) );
+            AssertEx::IsTrue( entry.safeSEH, L"NO_SEH sentinel sets safeSEH" );
+
+            ptr_t synthDir = 0;
+            AssertEx::IsTrue( FindInvertedTableEntry( proc, mt_mod32, entry.baseAddress, synthDir ) );
+            AssertEx::IsZero( synthDir, L"NO_SEH sentinel must not be treated as a synthetic directory" );
+
+            SetLastNtStatus( STATUS_SUCCESS );
+            AssertEx::NtSuccess( proc.nativeLdr().RemoveInvertedFunctionTable( entry ) );
+            AssertEx::NtSuccess( LastNtStatus(), L"RemoveInvertedFunctionTable clobbered LastNtStatus on NO_SEH entry" );
+            AssertEx::IsFalse( FindInvertedTableEntry( proc, mt_mod32, entry.baseAddress, synthDir ) );
         }
 
     private:
@@ -185,6 +244,141 @@ namespace Testing
             std::wstring unmapped = L"no VEH handler left registered after unmap, found "
                 + std::to_wstring( hits.size() );
             AssertEx::IsTrue( hits.empty(), unmapped.c_str() );
+        }
+
+        ptr_t GetInvertedTableAddress( Process& proc, eModType type )
+        {
+            SymbolData symbols;
+            AssertEx::NtSuccess( SymbolLoader( false ).Load( symbols ), L"Symbol loading failed" );
+
+            const uint32_t rva = type == mt_mod64 ? symbols.LdrpInvertedFunctionTable64 : symbols.LdrpInvertedFunctionTable32;
+            AssertEx::IsNotZero( rva, L"LdrpInvertedFunctionTable RVA" );
+
+            auto ntdll = proc.modules().GetModule( L"ntdll.dll", LdrList, type );
+            AssertEx::IsNotNull( ntdll.get(), L"Target ntdll" );
+            return ntdll->baseAddress + rva;
+        }
+
+        bool FindInvertedTableEntry( Process& proc, eModType type, ptr_t imageBase, ptr_t& synthDir )
+        {
+            synthDir = 0;
+            const ptr_t tableAddr = GetInvertedTableAddress( proc, type );
+
+            auto inspect = [&]( auto table ) -> bool
+            {
+                AssertEx::NtSuccess( proc.memory().Read( tableAddr, sizeof( table ), &table ) );
+                const ULONG count = table.Count < _countof( table.Entries ) ? table.Count : static_cast<ULONG>(_countof( table.Entries ));
+                for (ULONG i = 0; i < count; i++)
+                {
+                    const auto& entry = table.Entries[i];
+                    if (entry.ImageBase != imageBase)
+                        continue;
+
+                    synthDir = DecodeSyntheticExceptionDir( entry );
+                    return true;
+                }
+
+                return false;
+            };
+
+            return type == mt_mod64
+                ? inspect( _RTL_INVERTED_FUNCTION_TABLE8<DWORD64>() )
+                : inspect( _RTL_INVERTED_FUNCTION_TABLE8<DWORD>() );
+        }
+
+        size_t CountFreedInvertedTableEntries( Process& proc, eModType type )
+        {
+            const ptr_t tableAddr = GetInvertedTableAddress( proc, type );
+
+            auto countFreed = [&]( auto table ) -> size_t
+            {
+                AssertEx::NtSuccess( proc.memory().Read( tableAddr, sizeof( table ), &table ) );
+                const ULONG count = table.Count < _countof( table.Entries ) ? table.Count : static_cast<ULONG>(_countof( table.Entries ));
+                size_t freed = 0;
+                for (ULONG i = 0; i < count; i++)
+                {
+                    MEMORY_BASIC_INFORMATION64 mbi = { };
+                    AssertEx::NtSuccess( proc.memory().Query( table.Entries[i].ImageBase, &mbi ) );
+                    if (mbi.State == MEM_FREE)
+                        freed++;
+                }
+
+                return freed;
+            };
+
+            return type == mt_mod64
+                ? countFreed( _RTL_INVERTED_FUNCTION_TABLE8<DWORD64>() )
+                : countFreed( _RTL_INVERTED_FUNCTION_TABLE8<DWORD>() );
+        }
+
+        void InvertedTableRemovedOnUnmap( const std::wstring& hostPath, const std::wstring& dllPath, eModType type )
+        {
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( hostPath, true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+
+            auto image = proc.mmap().MapImage( dllPath, ManualImports, &MapCallback );
+            AssertEx::NtSuccess( image.status );
+            AssertEx::IsNotNull( image.result().get(), L"Mapped image" );
+
+            ptr_t synthDir = 0;
+            AssertEx::IsTrue( FindInvertedTableEntry( proc, type, image.result()->baseAddress, synthDir ),
+                              L"Mapped image missing from LdrpInvertedFunctionTable" );
+
+            // TestDll32 has no SafeSEH table, so InsertInvertedFunctionTable allocates a synthetic directory for it
+            if (type == mt_mod32)
+            {
+                AssertEx::IsNotZero( synthDir, L"Synthetic x86 ExceptionDirectory" );
+                MEMORY_BASIC_INFORMATION64 mbi = { };
+                AssertEx::NtSuccess( proc.memory().Query( synthDir, &mbi ) );
+                AssertEx::AreEqual<DWORD>( MEM_COMMIT, static_cast<DWORD>(mbi.State), L"Synthetic ExceptionDirectory state while mapped" );
+            }
+
+            AssertEx::NtSuccess( proc.mmap().UnmapAllModules() );
+
+            ptr_t afterSynthDir = 0;
+            AssertEx::IsFalse( FindInvertedTableEntry( proc, type, image.result()->baseAddress, afterSynthDir ),
+                               L"Unmapped image stayed in LdrpInvertedFunctionTable" );
+
+            if (synthDir != 0)
+            {
+                MEMORY_BASIC_INFORMATION64 mbi = { };
+                AssertEx::NtSuccess( proc.memory().Query( synthDir, &mbi ) );
+                AssertEx::AreEqual<DWORD>( MEM_FREE, static_cast<DWORD>(mbi.State), L"Synthetic ExceptionDirectory state after unmap" );
+            }
+
+            // Removing an image that is no longer in the table is an idempotent no-op
+            AssertEx::AreEqual<NTSTATUS>( STATUS_SUCCESS, proc.nativeLdr().RemoveInvertedFunctionTable( *image.result() ) );
+        }
+
+        void InvertedTableRemovedOnFailedMap( const std::wstring& hostPath, const std::wstring& dllPath, eModType type )
+        {
+            auto [buf, size] = GetFileData( dllPath );
+            AssertEx::IsNotZero( size );
+
+            // Point LoadConfig.SecurityCookie above the target's user address space (WriteProcessMemory
+            // unprotects committed read-only sections, so an unmapped address is needed). EnableExceptions
+            // inserts the image into LdrpInvertedFunctionTable first, then InitializeCookie fails writing
+            // the cookie and triggers per-image rollback before imgMem is freed.
+            pe::PEImage localPe;
+            AssertEx::NtSuccess( localPe.Load( buf.get(), size, true ) );
+            auto loadCfg = localPe.DirectoryAddress( IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG );
+            AssertEx::IsNotZero( loadCfg, L"LoadConfig directory" );
+            if (type == mt_mod64)
+                reinterpret_cast<PIMAGE_LOAD_CONFIG_DIRECTORY64>(loadCfg)->SecurityCookie = 0x8000000000000000ULL;
+            else
+                reinterpret_cast<PIMAGE_LOAD_CONFIG_DIRECTORY32>(loadCfg)->SecurityCookie = 0xC0000000U;
+            localPe.Release();
+
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( hostPath, true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+
+            auto image = proc.mmap().MapImage( size, buf.get(), false, NoFlags );
+            AssertEx::IsFalse( NT_SUCCESS( image.status ), L"MapImage should fail in InitializeCookie" );
+
+            AssertEx::IsZero( CountFreedInvertedTableEntries( proc, type ),
+                              L"Failed mapping left a freed image in LdrpInvertedFunctionTable" );
         }
 
         void ValidateDllLoad( const DllLoadData& data )

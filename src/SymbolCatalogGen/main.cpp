@@ -40,6 +40,7 @@ const SymbolInfo g_symbols[] =
     { CatalogSymbol::LdrpHandleTlsData,             "LdrpHandleTlsData",             true },
     { CatalogSymbol::LdrpInvertedFunctionTable,     "LdrpInvertedFunctionTable",     true },
     { CatalogSymbol::RtlInsertInvertedFunctionTable, "RtlInsertInvertedFunctionTable", true },
+    { CatalogSymbol::RtlRemoveInvertedFunctionTable, "RtlRemoveInvertedFunctionTable", true },
     { CatalogSymbol::LdrpReleaseTlsEntry,           "LdrpReleaseTlsEntry",           true },
     { CatalogSymbol::LdrProtectMrdata,              "LdrProtectMrdata",              false },
 };

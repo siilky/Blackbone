@@ -18,6 +18,7 @@ enum class CatalogSymbol : uint8_t
     LdrpHandleTlsData,
     LdrpInvertedFunctionTable,          // Data: the fingerprint starts at an instruction that addresses it
     RtlInsertInvertedFunctionTable,
+    RtlRemoveInvertedFunctionTable,
     LdrpReleaseTlsEntry,
     LdrProtectMrdata,                   // x86 only
 };

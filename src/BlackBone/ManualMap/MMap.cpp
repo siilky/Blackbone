@@ -443,6 +443,7 @@ call_result_t<ModuleDataPtr> MMap::FindOrMapModule(
         if (!NT_SUCCESS( status = EnableExceptions( pImage ) ))
         {
             BLACKBONE_TRACE( L"ManualMap: Failed to enable exception handling for image %ls", ldrEntry.name.c_str() );
+            DisableExceptions( pImage );
             pImage->peImage.Release();
             _process.modules().RemoveManualModule( ldrEntry.name, mt );
             return status;
@@ -453,6 +454,9 @@ call_result_t<ModuleDataPtr> MMap::FindOrMapModule(
     if (!NT_SUCCESS ( status = InitializeCookie( pImage ) ))
     {
         BLACKBONE_TRACE( L"ManualMap: Failed to initialize cookie for image %ls", ldrEntry.name.c_str() );
+        if (!(flags & NoExceptions))
+            DisableExceptions( pImage );
+
         pImage->peImage.Release();
         _process.modules().RemoveManualModule( ldrEntry.name, mt );
         return status;
@@ -461,6 +465,9 @@ call_result_t<ModuleDataPtr> MMap::FindOrMapModule(
     // Unlink image from VAD list
     if (flags & HideVAD && !NT_SUCCESS( status = ConcealVad( pImage->imgMem ) ))
     {
+        if (!(flags & NoExceptions))
+            DisableExceptions( pImage );
+
         pImage->peImage.Release();
         _process.modules().RemoveManualModule( ldrEntry.name, mt );
         return status;
@@ -523,9 +530,9 @@ call_result_t<ModuleDataPtr> MMap::FindOrMapModule(
 /// <returns>Status code</returns>
 NTSTATUS MMap::UnmapAllModules()
 {
-    // Cleanup runs to the end for every image; the first static TLS release failure is
-    // reported. Only images whose static TLS entry was registered are released, so images
-    // without static TLS never load symbols. A missing loader pointer
+    // Cleanup runs to the end for every image; the first teardown failure — exception teardown
+    // or static TLS release — is reported. Only images whose static TLS entry was registered are
+    // released, so images without static TLS never load symbols. A missing loader pointer
     // (STATUS_INVALID_ADDRESS) is not an error.
     NTSTATUS result = STATUS_SUCCESS;
 
@@ -537,9 +544,16 @@ NTSTATUS MMap::UnmapAllModules()
         // Call main
         RunModuleInitializers( pImage, DLL_PROCESS_DETACH );
 
-        // Drop this image's per-image exception function table; the shared VEH outlives the loop
+        // Drop this image's per-image exception function table; the shared VEH outlives the loop.
+        // Teardown still frees the image below on failure (best-effort), but a failed removal of
+        // the inverted-table entry is reported so the caller learns the image was freed with stale
+        // exception state behind it.
         if (!(pImage->flags & NoExceptions))
-            DisableExceptions( pImage );
+        {
+            NTSTATUS excStatus = DisableExceptions( pImage );
+            if (!NT_SUCCESS( excStatus ) && NT_SUCCESS( result ))
+                result = excStatus;
+        }
 
         if (pImage->staticTls)
         {
@@ -1008,7 +1022,7 @@ NTSTATUS MMap::EnableExceptions( ImageContextPtr pImage )
                 auto a = AsmFactory::GetAssembler( pImage->ldrEntry.type );
                 uint64_t result = 0;
 
-                pImage->pExpTableAddr = expTableRVA + pImage->imgMem.ptr<ptr_t>();
+                ptr_t expTableAddr = expTableRVA + pImage->imgMem.ptr<ptr_t>();
                 auto pAddTable = _process.modules().GetNtdllExport( "RtlAddFunctionTable", pImage->ldrEntry.type );
                 if (!pAddTable)
                     return pAddTable.status;
@@ -1016,7 +1030,7 @@ NTSTATUS MMap::EnableExceptions( ImageContextPtr pImage )
                 a->GenPrologue();
                 a->GenCall(
                     pAddTable->procAddress, {
-                    pImage->pExpTableAddr,
+                    expTableAddr,
                     size / sizeof( IMAGE_RUNTIME_FUNCTION_ENTRY ),
                     pImage->imgMem.ptr() }
                 );
@@ -1027,6 +1041,8 @@ NTSTATUS MMap::EnableExceptions( ImageContextPtr pImage )
                 auto status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
                 if (!NT_SUCCESS( status ))
                     return status;
+
+                pImage->pExpTableAddr = expTableAddr;
             }
             // No exception table, nothing to register
             else
@@ -1052,18 +1068,20 @@ NTSTATUS MMap::DisableExceptions( ImageContextPtr pImage )
 {
     BLACKBONE_TRACE( L"ManualMap: Disabling exception support for image '%ls'", pImage->ldrEntry.name.c_str() );
 
-    // Per-image teardown only: drop the x64 RtlAddFunctionTable fallback registered for this
-    // image. The shared VEH is image-independent and is removed once in UnmapAllModules, after
-    // every image has detached, so it is not touched here.
+    // Per-image teardown only: remove the inverted-table entry (or the x64 RtlAddFunctionTable
+    // fallback) and the x64 module-table slot. The shared VEH is image-independent and is
+    // removed once in UnmapAllModules, after every image has detached, so it is not touched here.
     if (pImage->ldrEntry.type == mt_mod64)
     {
         // Remove this image from the shared module table before its memory is freed, so the
         // handler never dispatches through a freed range.
         _expMgr.DropModuleTableEntry( pImage->ldrEntry.baseAddress );
+    }
 
-        if (!pImage->pExpTableAddr)
-            return STATUS_NOT_FOUND;
+    NTSTATUS tableStatus = _process.nativeLdr().RemoveInvertedFunctionTable( pImage->ldrEntry );
 
+    if (pImage->ldrEntry.type == mt_mod64 && pImage->pExpTableAddr)
+    {
         auto a = AsmFactory::GetAssembler( pImage->ldrEntry.type );
         uint64_t result = 0;
 
@@ -1080,9 +1098,15 @@ NTSTATUS MMap::DisableExceptions( ImageContextPtr pImage )
         auto status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
         if (!NT_SUCCESS( status ))
             return status;
+
+        pImage->pExpTableAddr = 0;
+
+        // The fallback registration is gone; report the inverted-table removal status rather than
+        // forcing success, so a failure to resolve or read that table is not masked here.
+        return tableStatus;
     }
 
-    return STATUS_SUCCESS;
+    return tableStatus;
 }
 
 /// <summary>

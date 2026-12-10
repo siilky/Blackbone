@@ -29,6 +29,41 @@ struct NtLdrEntry : ModuleData
     bool safeSEH = false;
 };
 
+/// <summary>
+/// Decode the synthetic exception directory that InsertInvertedFunctionTable allocates for an
+/// image lacking its own SEH/.pdata table. ntdll keeps RtlEncodeSystemPointer(block) in the
+/// entry's ExceptionDirectory, so the decode mirrors that encoding with the shared
+/// KUSER_SHARED_DATA cookie. Returns 0 when the entry carries the image's own in-range directory,
+/// none at all, or the x86 NO_SEH / pure-IL sentinel (SizeOfTable == UINT32_MAX); a synthetic
+/// block always lies outside the image. Shared by the mapper's teardown and its test so the
+/// encoding invariant lives in one place.
+/// </summary>
+template<typename T>
+inline ptr_t DecodeSyntheticExceptionDir( const _RTL_INVERTED_FUNCTION_TABLE_ENTRY<T>& entry )
+{
+    const uint32_t cookie = *reinterpret_cast<const uint32_t*>(0x7FFE0330);
+    ptr_t decoded = 0;
+
+    if constexpr (sizeof( T ) == sizeof( uint64_t ))
+    {
+        // x64: an encoded block is written only when the image has no .pdata (SizeOfTable == 0);
+        // a non-zero SizeOfTable means ntdll kept the image's own directory VA.
+        if (entry.SizeOfTable == 0 && entry.ExceptionDirectory != 0)
+            decoded = _rotl64( entry.ExceptionDirectory, cookie & 0x3F ) ^ static_cast<uint64_t>(cookie);
+    }
+    else if (entry.SizeOfTable != UINT32_MAX)
+    {
+        const uint32_t ptr32 = _rotl( static_cast<uint32_t>(entry.ExceptionDirectory), cookie & 0x1F ) ^ cookie;
+        if (ptr32 != UINT32_MAX)
+            decoded = ptr32;
+    }
+
+    if (decoded != 0 && (decoded < entry.ImageBase || decoded >= entry.ImageBase + entry.ImageSize))
+        return decoded;
+
+    return 0;
+}
+
 class NtLdr
 {
 public:
@@ -64,6 +99,13 @@ public:
     /// <param name="mod">Module data</param>
     /// <returns>Status code</returns>
     BLACKBONE_API NTSTATUS InsertInvertedFunctionTable( NtLdrEntry& mod );
+
+    /// <summary>
+    /// Remove module record from LdrpInvertedFunctionTable
+    /// </summary>
+    /// <param name="mod">Module data</param>
+    /// <returns>Status code</returns>
+    BLACKBONE_API NTSTATUS RemoveInvertedFunctionTable( const ModuleData& mod );
 
     /// <summary>
     /// Free static TLS

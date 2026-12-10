@@ -82,6 +82,8 @@ namespace Testing
         { &SymbolData::LdrpInvertedFunctionTable64, L"LdrpInvertedFunctionTable64" },
         { &SymbolData::RtlInsertInvertedFunctionTable32, L"RtlInsertInvertedFunctionTable32" },
         { &SymbolData::RtlInsertInvertedFunctionTable64, L"RtlInsertInvertedFunctionTable64" },
+        { &SymbolData::RtlRemoveInvertedFunctionTable32, L"RtlRemoveInvertedFunctionTable32" },
+        { &SymbolData::RtlRemoveInvertedFunctionTable64, L"RtlRemoveInvertedFunctionTable64" },
         { &SymbolData::LdrpReleaseTlsEntry32, L"LdrpReleaseTlsEntry32" },
         { &SymbolData::LdrpReleaseTlsEntry64, L"LdrpReleaseTlsEntry64" },
         { &SymbolData::LdrProtectMrdata, L"LdrProtectMrdata" },
@@ -163,6 +165,8 @@ namespace Testing
             AssertEx::AreEqual( downloaded.LdrpInvertedFunctionTable64, local.LdrpInvertedFunctionTable64, L"LdrpInvertedFunctionTable64" );
             AssertEx::AreEqual( downloaded.RtlInsertInvertedFunctionTable32, local.RtlInsertInvertedFunctionTable32, L"RtlInsertInvertedFunctionTable32" );
             AssertEx::AreEqual( downloaded.RtlInsertInvertedFunctionTable64, local.RtlInsertInvertedFunctionTable64, L"RtlInsertInvertedFunctionTable64" );
+            AssertEx::AreEqual( downloaded.RtlRemoveInvertedFunctionTable32, local.RtlRemoveInvertedFunctionTable32, L"RtlRemoveInvertedFunctionTable32" );
+            AssertEx::AreEqual( downloaded.RtlRemoveInvertedFunctionTable64, local.RtlRemoveInvertedFunctionTable64, L"RtlRemoveInvertedFunctionTable64" );
             AssertEx::AreEqual( downloaded.LdrpReleaseTlsEntry32, local.LdrpReleaseTlsEntry32, L"LdrpReleaseTlsEntry32" );
             AssertEx::AreEqual( downloaded.LdrpReleaseTlsEntry64, local.LdrpReleaseTlsEntry64, L"LdrpReleaseTlsEntry64" );
             AssertEx::AreEqual( downloaded.LdrProtectMrdata, local.LdrProtectMrdata, L"LdrProtectMrdata" );

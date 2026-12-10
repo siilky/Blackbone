@@ -287,6 +287,9 @@ NTSTATUS NtLdr::InsertInvertedFunctionTable( NtLdrEntry& mod )
             auto status = memory.Write( LdrpInvertedFunctionTable + field_ofst, size, &pEncoded );
             memory.Protect( LdrpInvertedFunctionTable + field_ofst, sizeof( ptr_t ), flOld, &flOld );
 
+            if (!NT_SUCCESS( status ))
+                mem->Free();
+
             return status;
         }
 
@@ -297,6 +300,96 @@ NTSTATUS NtLdr::InsertInvertedFunctionTable( NtLdrEntry& mod )
         return InsertP( _RTL_INVERTED_FUNCTION_TABLE8<DWORD64>() );
     else
         return InsertP( _RTL_INVERTED_FUNCTION_TABLE8<DWORD>() );
+}
+
+/// <summary>
+/// Remove module record from LdrpInvertedFunctionTable
+/// </summary>
+/// <param name="mod">Module data</param>
+/// <returns>Status code</returns>
+NTSTATUS NtLdr::RemoveInvertedFunctionTable( const ModuleData& mod )
+{
+    uint32_t RtlRemoveInvertedFunctionTableRva = GetSymbols().RtlRemoveInvertedFunctionTable64;
+    uint32_t LdrpInvertedFunctionTableRva = GetSymbols().LdrpInvertedFunctionTable64;
+    if (mod.type == mt_mod32)
+    {
+        RtlRemoveInvertedFunctionTableRva = GetSymbols().RtlRemoveInvertedFunctionTable32;
+        LdrpInvertedFunctionTableRva = GetSymbols().LdrpInvertedFunctionTable32;
+    }
+
+    auto invertedTable = GetSymbolAddress( _process, LdrpInvertedFunctionTableRva, mod.type );
+    if (!invertedTable)
+        return invertedTable.status;
+
+    ptr_t LdrpInvertedFunctionTable = invertedTable.result();
+
+    auto RemoveP = [&]( auto table ) -> NTSTATUS
+    {
+        auto& memory = _process.memory();
+        auto status = memory.Read( LdrpInvertedFunctionTable, sizeof( table ), &table );
+        if (!NT_SUCCESS( status ))
+            return status;
+
+        const ULONG count = table.Count < _countof( table.Entries ) ? table.Count : static_cast<ULONG>(_countof( table.Entries ));
+        ptr_t synthDir = 0;
+        bool found = false;
+
+        for (ULONG i = 0; i < count; i++)
+        {
+            const auto& entry = table.Entries[i];
+            if (entry.ImageBase != mod.baseAddress)
+                continue;
+
+            found = true;
+            synthDir = DecodeSyntheticExceptionDir( entry );
+            break;
+        }
+
+        // Nothing to remove: the image never entered the table (x64 RtlAddFunctionTable fallback,
+        // or an insertion that never took). Resolving the removal routine is deferred to here, so a
+        // build whose symbol set lacks it still succeeds whenever no entry is listed.
+        if (!found)
+            return STATUS_SUCCESS;
+
+        auto removeFn = GetSymbolAddress( _process, RtlRemoveInvertedFunctionTableRva, mod.type );
+        if (!removeFn)
+            return removeFn.status;
+
+        uint64_t result = 0;
+        auto a = AsmFactory::GetAssembler( mod.type );
+
+        a->GenPrologue();
+        a->GenCall( removeFn.result(), { mod.baseAddress }, cc_fastcall );
+        _process.remote().AddReturnWithEvent( *a, mod.type );
+        a->GenEpilogue();
+
+        auto execStatus = _process.remote().ExecInWorkerThread( *a->assembler(), result );
+        if (!NT_SUCCESS( execStatus ))
+            return execStatus;
+
+        status = memory.Read( LdrpInvertedFunctionTable, sizeof( table ), &table );
+        if (!NT_SUCCESS( status ))
+            return status;
+
+        const ULONG afterCount = table.Count < _countof( table.Entries ) ? table.Count : static_cast<ULONG>(_countof( table.Entries ));
+        for (ULONG i = 0; i < afterCount; i++)
+            if (table.Entries[i].ImageBase == mod.baseAddress)
+                return execStatus == STATUS_TIMEOUT ? STATUS_TIMEOUT : STATUS_UNSUCCESSFUL;
+
+        // Free the synthetic directory only once the entry is confirmed gone from the table, so no
+        // reader can observe a dangling ExceptionDirectory pointer. The entry is already gone, so a
+        // later call cannot rediscover this block through the table; report a failed free instead
+        // of dropping it to a silent leak.
+        if (synthDir != 0)
+            return memory.Free( synthDir );
+
+        return STATUS_SUCCESS;
+    };
+
+    if (mod.type == mt_mod64)
+        return RemoveP( _RTL_INVERTED_FUNCTION_TABLE8<DWORD64>() );
+    else
+        return RemoveP( _RTL_INVERTED_FUNCTION_TABLE8<DWORD>() );
 }
 
 /// <summary>
