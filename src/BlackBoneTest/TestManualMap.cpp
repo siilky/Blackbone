@@ -71,6 +71,16 @@ namespace Testing
             MapFromMemory( GetTestHelperHost64(), GetTestHelperDll64() );
         }
 
+        TEST_METHOD( EarlierImageSurvivesFailedMap32 )
+        {
+            EarlierImageSurvivesFailedMap( GetTestHelperHost32(), GetTestHelperDll32() );
+        }
+
+        TEST_METHOD( EarlierImageSurvivesFailedMap64 )
+        {
+            EarlierImageSurvivesFailedMap( GetTestHelperHost64(), GetTestHelperDll64() );
+        }
+
         // A stable, unpatched prefix of MExcept::_handler64: the CreateVEH stub only rewrites the
         // 0xDEADBEEF... module-table placeholders that come after it, so this run is a reliable
         // signature of a registered x64 vectored handler in the target. The 0x63 0x73 0x6D 0xE0
@@ -83,14 +93,9 @@ namespace Testing
             } );
         }
 
-        // A stable, unpatched run from MExcept::_handler32 (the two fs-segment reads and the PEB
-        // access), located past the 0xDEADDA7A / 0xDEADC0D2 placeholders the stub rewrites.
         TEST_METHOD( OneHandlerPerMMap32 )
         {
-            OneVEHPerMMap( GetTestHelperHost32(), GetTestHelperDll32(), {
-                0x64, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x64, 0x8B, 0x0D, 0x30, 0x00, 0x00, 0x00,
-                0x89, 0x5D, 0xF8, 0x8B, 0x81, 0xA4, 0x00, 0x00, 0x00, 0x83, 0xF8, 0x06
-            } );
+            OneVEHPerMMap( GetTestHelperHost32(), GetTestHelperDll32(), handler32Sig );
         }
 
         TEST_METHOD( InvertedTableRemovedOnUnmap32 )
@@ -152,6 +157,117 @@ namespace Testing
         }
 
     private:
+        void EarlierImageSurvivesFailedMap( const std::wstring& hostPath, const std::wstring& dllPath )
+        {
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( hostPath, true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+
+            const auto missingDll = dllPath + L".missing";
+            auto failed = proc.mmap().MapImage( missingDll );
+            AssertEx::AreEqual<NTSTATUS>( STATUS_OBJECT_NAME_NOT_FOUND, failed.status );
+            AssertEx::IsNull( proc.remote().getWorker().get(), L"Failed first map left the RPC worker running" );
+
+            failed = proc.mmap().MapImage( missingDll, NoThreads );
+            AssertEx::AreEqual<NTSTATUS>( STATUS_OBJECT_NAME_NOT_FOUND, failed.status );
+            AssertEx::IsNull( proc.remote().getExecThread().get(), L"Failed first NoThreads map left an execution thread selected" );
+
+            // The copied image reports its last DllMain reason to a block that survives unmap.
+            auto reason = proc.memory().Allocate( sizeof( DWORD ), PAGE_READWRITE );
+            AssertEx::NtSuccess( reason.status );
+            auto [buf, size] = GetFileData( dllPath );
+            AssertEx::IsNotZero( size );
+            pe::PEImage fixture;
+            AssertEx::NtSuccess( fixture.Load( buf.get(), size, true ) );
+            const auto entryPoint = fixture.ResolveRVAToVA( static_cast<uintptr_t>(fixture.entryPoint( 0 )) );
+            AssertEx::IsNotZero( entryPoint );
+
+            using namespace asmjit::x86;
+            auto helper = AsmFactory::GetAssembler( fixture.mType() );
+            auto& code = *helper->assembler();
+            code.mov( (*helper)->zax(), reason->ptr() );
+            if (fixture.mType() == mt_mod32)
+                code.mov( edx, dword_ptr( esp, 8 ) );
+            code.mov( dword_ptr( (*helper)->zax() ), edx );
+            code.mov( eax, TRUE );
+            if (fixture.mType() == mt_mod32)
+                code.ret( 3 * sizeof( DWORD ) );
+            else
+                code.ret();
+            auto entryCode = IAsmHelper::Finalize( code, 0 );
+            AssertEx::NtSuccess( entryCode.status );
+            AssertEx::IsTrue( entryPoint + entryCode->size() <= reinterpret_cast<uintptr_t>(buf.get() + size) );
+            memcpy( reinterpret_cast<void*>(entryPoint), entryCode->data(), entryCode->size() );
+            fixture.Release();
+
+            auto first = proc.mmap().MapImage( size, buf.get(), false, NoTLS );
+            AssertEx::NtSuccess( first.status );
+            AssertEx::IsNotNull( first.result().get() );
+            auto attached = proc.memory().Read<DWORD>( reason->ptr() );
+            AssertEx::NtSuccess( attached.status );
+            AssertEx::AreEqual<DWORD>( DLL_PROCESS_ATTACH, attached.result() );
+            const auto base = first.result()->baseAddress;
+            const auto worker = proc.remote().getWorker();
+            AssertEx::IsNotNull( worker.get() );
+
+            failed = proc.mmap().MapImage( missingDll );
+            AssertEx::AreEqual<NTSTATUS>( STATUS_OBJECT_NAME_NOT_FOUND, failed.status );
+            AssertEx::IsTrue( proc.remote().getWorker() == worker, L"Mapping failure reset the RPC worker" );
+
+            failed = proc.mmap().MapImage( missingDll, NoThreads );
+            AssertEx::AreEqual<NTSTATUS>( STATUS_OBJECT_NAME_NOT_FOUND, failed.status );
+            AssertEx::IsTrue( proc.remote().getExecThread() == worker, L"Failed NoThreads map changed the execution thread" );
+
+            AssertEx::NtSuccess( proc.mmap().UnmapAllModules() );
+
+            MEMORY_BASIC_INFORMATION64 region = { };
+            AssertEx::NtSuccess( proc.memory().Query( base, &region ) );
+            AssertEx::AreEqual<DWORD>( MEM_FREE, static_cast<DWORD>(region.State), L"Earlier image memory after unmap" );
+            auto detached = proc.memory().Read<DWORD>( reason->ptr() );
+            AssertEx::NtSuccess( detached.status );
+            AssertEx::AreEqual<DWORD>( DLL_PROCESS_DETACH, detached.result(), L"Earlier image never detached" );
+
+            // Inverse direction, WOW64 targets only: an earlier NoThreads image keeps its hijacked
+            // execution thread and no worker thread after a failed default MapImage, then unmaps
+            // cleanly. On a native x64 target the attach and the unmap detach run through the
+            // ExecInAnyThread hijack path, which hits a pre-existing thread-quiescence race in the
+            // RPC codecave (TODO "Prove hijacked-thread quiescence before reusing the RPC codecave");
+            // skip native targets until that is fixed. The helper's main thread stays suspended, so
+            // give the hijack a user-mode loop thread to run on.
+            if (!proc.core().isWow64())
+                return;
+
+            AssertEx::NtSuccess( reason->Write<DWORD>( 0, 0 ) );
+            auto loopCode = proc.memory().Allocate( 0x1000, PAGE_EXECUTE_READWRITE );
+            AssertEx::NtSuccess( loopCode.status );
+            const uint8_t jmpSelf[] = { 0xEB, 0xFE };
+            AssertEx::NtSuccess( loopCode->Write( 0, sizeof( jmpSelf ), jmpSelf ) );
+            auto loopThread = proc.threads().CreateNew( loopCode->ptr(), 0 );
+            AssertEx::NtSuccess( loopThread.status );
+            for (int i = 0; i < 100 && loopThread.result()->execTime() < 100000; ++i)
+                Sleep( 5 );
+
+            auto noThreads = proc.mmap().MapImage( size, buf.get(), false, NoThreads | NoTLS | NoExceptions );
+            AssertEx::NtSuccess( noThreads.status );
+            AssertEx::IsNotNull( noThreads.result().get() );
+            AssertEx::IsNull( proc.remote().getWorker().get(), L"NoThreads map created an RPC worker" );
+            const auto hijackExec = proc.remote().getExecThread();
+            AssertEx::IsNotNull( hijackExec.get() );
+            const auto noThreadsBase = noThreads.result()->baseAddress;
+
+            failed = proc.mmap().MapImage( missingDll );
+            AssertEx::AreEqual<NTSTATUS>( STATUS_OBJECT_NAME_NOT_FOUND, failed.status );
+            AssertEx::IsNull( proc.remote().getWorker().get(), L"Failed map left a newly created RPC worker running" );
+            AssertEx::IsTrue( proc.remote().getExecThread() == hijackExec, L"Failed map changed the NoThreads execution thread" );
+
+            AssertEx::NtSuccess( proc.mmap().UnmapAllModules() );
+            AssertEx::IsNull( proc.remote().getExecThread().get(), L"UnmapAllModules left an execution thread selected" );
+
+            region = { };
+            AssertEx::NtSuccess( proc.memory().Query( noThreadsBase, &region ) );
+            AssertEx::AreEqual<DWORD>( MEM_FREE, static_cast<DWORD>(region.State), L"NoThreads image memory after unmap" );
+        }
+
         void MapFromFile( const std::wstring& hostPath, const std::wstring& dllPath )
         {
             Process& proc = _proc;
@@ -379,6 +495,14 @@ namespace Testing
 
             AssertEx::IsZero( CountFreedInvertedTableEntries( proc, type ),
                               L"Failed mapping left a freed image in LdrpInvertedFunctionTable" );
+
+            if (type == mt_mod32)
+            {
+                PatternSearch sig( handler32Sig );
+                std::vector<ptr_t> hits;
+                sig.SearchRemoteWhole( proc, false, 0, hits );
+                AssertEx::IsTrue( hits.empty(), L"Failed first mapping left the shared VEH registered" );
+            }
         }
 
         void ValidateDllLoad( const DllLoadData& data )
@@ -414,5 +538,12 @@ namespace Testing
     private:
         Process _proc;
         static inline std::set<std::wstring> nativeMods, modList;
+
+        // A stable, unpatched run from MExcept::_handler32 (the two fs-segment reads and the PEB
+        // access), located past the 0xDEADDA7A / 0xDEADC0D2 placeholders the stub rewrites.
+        static inline const std::vector<uint8_t> handler32Sig = {
+            0x64, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x64, 0x8B, 0x0D, 0x30, 0x00, 0x00, 0x00,
+            0x89, 0x5D, 0xF8, 0x8B, 0x81, 0xA4, 0x00, 0x00, 0x00, 0x83, 0xF8, 0x06
+        };
     };
 }

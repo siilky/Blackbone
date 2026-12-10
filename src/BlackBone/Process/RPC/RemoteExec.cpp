@@ -276,7 +276,7 @@ NTSTATUS RemoteExec::ExecInAnyThread( PVOID pCode, size_t size, uint64_t& callRe
     }
     else
     {
-        if (!NT_SUCCESS( status = thd->GetContext( ctx32, CONTEXT_CONTROL, true ) ))
+        if (!NT_SUCCESS( status = thd->GetContext( ctx32, WOW64_CONTEXT_CONTROL, true ) ))
         {
             thd->Resume();
             return status;
@@ -727,6 +727,28 @@ void RemoteExec::TerminateWorker()
         _workerThread.reset();
         _workerCode.Free();
     }
+
+    _hijackThread.reset();
+}
+
+/// <summary>
+/// Restore execution thread state saved before a failed caller operation,
+/// stopping any worker thread created since that snapshot.
+/// </summary>
+/// <param name="prevWorker">Saved getWorker() value</param>
+/// <param name="prevExec">Saved getExecThread() value</param>
+void RemoteExec::RestoreExecThread( const ThreadPtr& prevWorker, const ThreadPtr& prevExec )
+{
+    if (!prevWorker && _workerThread && _workerThread->valid())
+    {
+        _workerThread->Terminate();
+        _workerThread->Join();
+        _workerThread->Close();
+        _workerThread.reset();
+        _workerCode.Free();
+    }
+
+    _hijackThread = (prevExec != prevWorker) ? prevExec : nullptr;
 }
 
 /// <summary>

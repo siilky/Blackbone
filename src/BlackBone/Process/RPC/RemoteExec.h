@@ -195,6 +195,14 @@ public:
     BLACKBONE_API ThreadPtr getExecThread() { return _hijackThread ? _hijackThread : _workerThread; }
 
     /// <summary>
+    /// Restore execution thread state saved before a failed caller operation,
+    /// stopping any worker thread created since that snapshot.
+    /// </summary>
+    /// <param name="prevWorker">Saved getWorker() value</param>
+    /// <param name="prevExec">Saved getExecThread() value</param>
+    BLACKBONE_API void RestoreExecThread( const ThreadPtr& prevWorker, const ThreadPtr& prevExec );
+
+    /// <summary>
     /// Ge memory routines
     /// </summary>
     /// <returns></returns>

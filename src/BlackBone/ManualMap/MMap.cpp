@@ -94,14 +94,32 @@ call_result_t<ModuleDataPtr> MMap::MapImageInternal(
             return hMod;
     }
 
+    auto& remote = _process.remote();
+    const auto earlierImageCount = _images.size();
+    const auto earlierWorker = remote.getWorker();
+    const auto earlierExec = remote.getExecThread();
+    auto failMap = [&]( NTSTATUS status ) -> call_result_t<ModuleDataPtr>
+    {
+        if (earlierImageCount == 0)
+        {
+            _expMgr.RemoveVEH( _process );
+            Cleanup();
+        }
+        else
+        {
+            // Earlier images still need their RPC environment for detach; undo any execution-thread
+            // switch or worker creation performed by this failed call.
+            _images.resize( earlierImageCount );
+            remote.RestoreExecThread( earlierWorker, earlierExec );
+        }
+        return status;
+    };
+
     // Prepare target process
     auto mode = (flags & NoThreads) ? Worker_UseExisting : Worker_CreateNew;
-    auto status = _process.remote().CreateRPCEnvironment( mode, true );
+    auto status = remote.CreateRPCEnvironment( mode, true );
     if (!NT_SUCCESS( status ))
-    {
-        Cleanup();
-        return status;
-    }
+        return failMap( status );
 
     // No need to support exceptions if DEP is disabled
     if (_process.core().DEP() == false)
@@ -120,10 +138,7 @@ call_result_t<ModuleDataPtr> MMap::MapImageInternal(
     // Map module and all dependencies
     auto mod = FindOrMapModule( path, buffer, size, asImage, flags );
     if (!mod)
-    {
-        Cleanup();
-        return mod.status;
-    }
+        return failMap( mod.status );
 
     // Change process base module address if needed
     if (flags & RebaseProcess && !_images.empty() && _images.rbegin()->get()->peImage.isExe())
@@ -199,8 +214,7 @@ call_result_t<ModuleDataPtr> MMap::MapImageInternal(
             if (!NT_SUCCESS( status ))
             {
                 BLACKBONE_TRACE( L"ManualMap: ModuleInitializers failed for '%ls', status: 0x%X", img->ldrEntry.name.c_str(), status );
-                Cleanup();
-                return status;
+                return failMap( status );
             }
 
             // Wipe header
@@ -219,7 +233,6 @@ call_result_t<ModuleDataPtr> MMap::MapImageInternal(
         }
     }
 
-    //Cleanup();
     return mod;
 }
 
@@ -1616,9 +1629,9 @@ NTSTATUS MMap::AllocateInHighMem( MemBlock& imageMem, size_t size )
 /// <returns></returns>
 void MMap::Cleanup()
 {
-    // The shared VEH is torn down by RemoveVEH in UnmapAllModules, not here: its codecave and
-    // module table are own=false, so a failed MapImage (which also reaches Cleanup) must leave them
-    // and the registration in place for images that stayed mapped.
+    // Public Cleanup tears down the RPC environment and local tracking while leaving already-mapped
+    // images running in the target, so their own=false shared VEH and module table stay registered
+    // here; UnmapAllModules and failed initial mappings call RemoveVEH explicitly before Cleanup.
     reset();
     _process.remote().reset();
 }
