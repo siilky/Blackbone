@@ -248,26 +248,38 @@ NTSTATUS RemoteExec::ExecInAnyThread( PVOID pCode, size_t size, uint64_t& callRe
         }
 
         //
-        // Preserve thread context
-        // I don't care about FPU, XMM and anything else
-        // Stack must be aligned on 16 bytes 
+        // Preserve the hijacked thread's context (FPU/XMM are intentionally not saved).
         //
-        (*a)->sub( asmjit::x86::rsp, count * sizeof( uint64_t ) );
+        // Push the flags before reserving the register slots so the first saved register (rax) does
+        // not overwrite them. Otherwise popfq below would reload rax as the flags, and a wrong flags
+        // value - a set trap flag in particular - faults the thread the moment it resumes.
         (*a)->pushfq();
+        (*a)->sub( asmjit::x86::rsp, count * sizeof( uint64_t ) );
 
         // Save registers
         for (int i = 0; i < count; i++)
             (*a)->mov( asmjit::x86::Mem( asmjit::x86::rsp, i * sizeof( uint64_t ) ), regs[i] );
 
+        // The thread was suspended at an arbitrary instruction, so rsp has an unknown 16-byte
+        // alignment. GenCall reserves 0x38 before its own call, so it needs rsp == 8 (mod 16) on
+        // entry for that call to land 16-byte aligned, as the x64 ABI requires of the callee. Force
+        // that: drop to a 16-byte boundary, then back off 8. The exact original rsp is kept in rbp
+        // (nonvolatile, preserved across the calls) to undo this before restoring the registers.
+        (*a)->mov( asmjit::x86::rbp, asmjit::x86::rsp );
+        (*a)->and_( asmjit::x86::rsp, -16 );
+        (*a)->sub( asmjit::x86::rsp, 8 );
+
         a->GenCall( _userCode[_currentBufferIdx].ptr(), { _userData[_currentBufferIdx].ptr() } );
         AddReturnWithEvent( *a, mt_mod64, rt_int32, INTRET_OFFSET );
+
+        (*a)->mov( asmjit::x86::rsp, asmjit::x86::rbp );
 
         // Restore registers
         for (int i = 0; i < count; i++)
             (*a)->mov( regs[i], asmjit::x86::Mem( asmjit::x86::rsp, i * sizeof( uint64_t ) ) );
 
-        (*a)->popfq();
         (*a)->add( asmjit::x86::rsp, count * sizeof( uint64_t ) );
+        (*a)->popfq();
 
         // jmp [rip]
         (*a)->embed_uint16( '\xFF\x25' );
@@ -324,8 +336,19 @@ NTSTATUS RemoteExec::ExecInAnyThread( PVOID pCode, size_t size, uint64_t& callRe
     thd->Resume();
     if (NT_SUCCESS( status ))
     {
-        WaitForSingleObject( _hWaitEvent, 20 * 1000/*INFINITE*/ );
+        const DWORD waitResult = WaitForSingleObject( _hWaitEvent, 20 * 1000 );
         status = _userData[_currentBufferIdx].Read( INTRET_OFFSET, callResult );
+
+        // The stub signals the event from inside the codecave and only afterwards restores the
+        // registers and jumps back, so once it has signaled the thread is still running injected
+        // code. Prove it has left every RPC codecave before returning, or a close succession of
+        // hijacked calls overwrites a buffer the thread has not yet left (the two-buffer rotation
+        // hides only a single call of that succession). Gate only on an actual signal: a timeout
+        // means the thread never left the codecave, and forcing a failure would let the caller roll
+        // back and free the codecave under a thread still executing it. The timeout keeps its prior
+        // handling, tracked for ExecInWorkerThread in the NtLdr RPC-environment TODO.
+        if (waitResult == WAIT_OBJECT_0 && NT_SUCCESS( status ))
+            status = WaitForCodecaveQuiescence( thd );
     }
 
     SwitchActiveBuffer();
@@ -620,7 +643,7 @@ NTSTATUS RemoteExec::PrepareCallAssembly(
 /// <returns>Status</returns>
 NTSTATUS RemoteExec::ReserveCode( size_t size )
 {
-    // G02 x64 bounds both wrappers: 51 instructions * 15 bytes + 14 raw bytes < 0x400.
+    // G02 x64 bounds both wrappers: 55 instructions * 15 bytes + 14 raw bytes < 0x400.
     constexpr size_t wrapperHeadroom = 0x400;
     if (size > SIZE_MAX - wrapperHeadroom)
         return STATUS_INTEGER_OVERFLOW;
@@ -652,6 +675,75 @@ NTSTATUS RemoteExec::CopyCode( PVOID pCode, size_t size )
         return status;
 
     return _userCode[_currentBufferIdx].Write( 0, size, pCode );
+}
+
+
+NTSTATUS RemoteExec::WaitForCodecaveQuiescence( ThreadPtr& thd )
+{
+    // A trampoline can live in either _userCode buffer, and a thread suspended mid-tail of an
+    // earlier call resumes into that earlier buffer after the current one, so quiescence means the
+    // thread is executing neither buffer. Checking both also covers that unwinding transition.
+    auto inAnyCave = [this]( ptr_t addr )
+    {
+        for (const auto& cave : _userCode)
+            if (cave.valid() && addr >= cave.ptr() && addr < cave.ptr() + cave.size())
+                return true;
+
+        return false;
+    };
+
+    const bool wow64 = _process.core().isWow64();
+
+    // A signaled stub leaves the codecave within microseconds; a bounded deadline turns a thread
+    // that never leaves (corrupted or terminating target) into a failure instead of a hang. The
+    // poll is gentle - one context read, then Sleep - because a tight suspend/resume loop was
+    // observed to destabilize the hijacked thread.
+    const uint64_t deadline = GetTickCount64() + 10 * 1000;
+    for (;;)
+    {
+        ptr_t ip = 0, sp = 0;
+        if (wow64)
+        {
+            _CONTEXT32 ctx = { 0 };
+            NTSTATUS status = thd->GetContext( ctx, WOW64_CONTEXT_CONTROL );
+            if (!NT_SUCCESS( status ))
+                return status;
+
+            ip = ctx.Eip;
+            sp = ctx.Esp;
+        }
+        else
+        {
+            _CONTEXT64 ctx = { 0 };
+            NTSTATUS status = thd->GetContext( ctx, CONTEXT64_CONTROL );
+            if (!NT_SUCCESS( status ))
+                return status;
+
+            ip = ctx.Rip;
+            sp = ctx.Rsp;
+        }
+
+        bool pending = inAnyCave( ip );
+
+        // The stub signals the event through `call NtSetEvent`, so while it is inside ntdll the
+        // return address on top of the stack still points into the codecave tail it will resume. A
+        // failed read must not pass as quiescent: keep waiting until it succeeds and clears the
+        // return address (or until the context read fails and reports the thread gone).
+        if (!pending && sp != 0)
+        {
+            ptr_t ret = 0;
+            if (!NT_SUCCESS( _memory.Read( sp, wow64 ? sizeof( uint32_t ) : sizeof( uint64_t ), &ret ) ) || inAnyCave( ret ))
+                pending = true;
+        }
+
+        if (!pending)
+            return STATUS_SUCCESS;
+
+        if (GetTickCount64() >= deadline)
+            return STATUS_UNSUCCESSFUL;
+
+        Sleep( 1 );
+    }
 }
 
 /// <summary>

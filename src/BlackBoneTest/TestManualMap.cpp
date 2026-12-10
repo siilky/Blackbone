@@ -81,6 +81,126 @@ namespace Testing
             EarlierImageSurvivesFailedMap( GetTestHelperHost64(), GetTestHelperDll64() );
         }
 
+        // The native x64 ExecInAnyThread trampoline must present the injected call with a
+        // 16-byte-aligned stack no matter where the hijacked thread was suspended. Park the hijack
+        // target deliberately on a 16-byte boundary (rsp % 16 == 0) and have the injected DllMain
+        // record the low nibble of its entry rsp: the x64 ABI puts it at 8, and without the
+        // trampoline's alignment the whole call chain shifts and DllMain would enter at 0 instead.
+        TEST_METHOD( HijackTrampolineAlignsStack64 )
+        {
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( GetTestHelperHost64(), true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+
+            // x86 targets take the WOW64 trampoline, which this alignment does not apply to.
+            if (proc.core().isWow64())
+                return;
+
+            auto slot = proc.memory().Allocate( sizeof( DWORD ), PAGE_READWRITE );
+            AssertEx::NtSuccess( slot.status );
+            AssertEx::NtSuccess( slot->Write<DWORD>( 0, 0xFFFFFFFF ) );
+
+            auto [buf, size] = GetFileData( GetTestHelperDll64() );
+            AssertEx::IsNotZero( size );
+            pe::PEImage fixture;
+            AssertEx::NtSuccess( fixture.Load( buf.get(), size, true ) );
+            const auto entryPoint = fixture.ResolveRVAToVA( static_cast<uintptr_t>(fixture.entryPoint( 0 )) );
+            AssertEx::IsNotZero( entryPoint );
+
+            // Entry stub: store the low nibble of rsp at entry into the result slot before touching
+            // the stack. rdx holds the DllMain reason, which this test does not use.
+            using namespace asmjit::x86;
+            auto helper = AsmFactory::GetAssembler( fixture.mType() );
+            auto& code = *helper->assembler();
+            code.mov( rdx, rsp );
+            code.and_( rdx, 0xF );
+            code.mov( rax, slot->ptr() );
+            code.mov( dword_ptr( rax ), edx );
+            code.mov( eax, TRUE );
+            code.ret();
+            auto entryCode = IAsmHelper::Finalize( code, 0 );
+            AssertEx::NtSuccess( entryCode.status );
+            AssertEx::IsTrue( entryPoint + entryCode->size() <= reinterpret_cast<uintptr_t>(buf.get() + size) );
+            memcpy( reinterpret_cast<void*>(entryPoint), entryCode->data(), entryCode->size() );
+            fixture.Release();
+
+            // Loop thread deliberately parked with rsp % 16 == 0: "and rsp, -16 ; jmp $".
+            auto loopCode = proc.memory().Allocate( 0x1000, PAGE_EXECUTE_READWRITE );
+            AssertEx::NtSuccess( loopCode.status );
+            const uint8_t misalignLoop[] = { 0x48, 0x83, 0xE4, 0xF0, 0xEB, 0xFE };
+            AssertEx::NtSuccess( loopCode->Write( 0, sizeof( misalignLoop ), misalignLoop ) );
+            auto loopThread = proc.threads().CreateNew( loopCode->ptr(), 0 );
+            AssertEx::NtSuccess( loopThread.status );
+            for (int i = 0; i < 100 && loopThread.result()->execTime() < 100000; ++i)
+                Sleep( 5 );
+
+            auto mapped = proc.mmap().MapImage( size, buf.get(), false, NoThreads | NoTLS | NoExceptions );
+            AssertEx::NtSuccess( mapped.status );
+            AssertEx::IsNotNull( mapped.result().get() );
+            AssertEx::IsTrue( proc.remote().getExecThread()->id() == loopThread.result()->id(),
+                L"Hijack did not select the crafted loop thread" );
+
+            auto alignment = proc.memory().Read<DWORD>( slot->ptr() );
+            AssertEx::NtSuccess( alignment.status );
+            AssertEx::AreEqual<DWORD>( 8, alignment.result(), L"Injected call entered on a misaligned stack" );
+
+            AssertEx::NtSuccess( proc.mmap().UnmapAllModules() );
+        }
+
+        // The native x64 stub saves RFLAGS in their own slot so popfq restores them and not a stale
+        // rax. Park the hijack target with the trap-flag bit set in rax (mov rax, 0x100 ; jmp $): a
+        // correct restore puts back the thread's real flags (trap flag clear), a broken one copies
+        // rax into RFLAGS, sets the trap flag, and the thread faults the instant it resumes - so the
+        // follow-up unmap (a second hijacked call) can no longer run on it.
+        TEST_METHOD( HijackTrampolineRestoresFlags64 )
+        {
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( GetTestHelperHost64(), true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+
+            // x86 targets take the WOW64 trampoline (pushad/pushfd), which is not affected.
+            if (proc.core().isWow64())
+                return;
+
+            auto [buf, size] = GetFileData( GetTestHelperDll64() );
+            AssertEx::IsNotZero( size );
+            pe::PEImage fixture;
+            AssertEx::NtSuccess( fixture.Load( buf.get(), size, true ) );
+            const auto entryPoint = fixture.ResolveRVAToVA( static_cast<uintptr_t>(fixture.entryPoint( 0 )) );
+            AssertEx::IsNotZero( entryPoint );
+
+            using namespace asmjit::x86;
+            auto helper = AsmFactory::GetAssembler( fixture.mType() );
+            auto& code = *helper->assembler();
+            code.mov( eax, TRUE );
+            code.ret();
+            auto entryCode = IAsmHelper::Finalize( code, 0 );
+            AssertEx::NtSuccess( entryCode.status );
+            AssertEx::IsTrue( entryPoint + entryCode->size() <= reinterpret_cast<uintptr_t>(buf.get() + size) );
+            memcpy( reinterpret_cast<void*>(entryPoint), entryCode->data(), entryCode->size() );
+            fixture.Release();
+
+            // Loop thread parked with the trap-flag bit live in rax: "mov rax, 0x100 ; jmp $".
+            auto loopCode = proc.memory().Allocate( 0x1000, PAGE_EXECUTE_READWRITE );
+            AssertEx::NtSuccess( loopCode.status );
+            const uint8_t trapFlagLoop[] = { 0x48, 0xC7, 0xC0, 0x00, 0x01, 0x00, 0x00, 0xEB, 0xFE };
+            AssertEx::NtSuccess( loopCode->Write( 0, sizeof( trapFlagLoop ), trapFlagLoop ) );
+            auto loopThread = proc.threads().CreateNew( loopCode->ptr(), 0 );
+            AssertEx::NtSuccess( loopThread.status );
+            for (int i = 0; i < 100 && loopThread.result()->execTime() < 100000; ++i)
+                Sleep( 5 );
+
+            auto mapped = proc.mmap().MapImage( size, buf.get(), false, NoThreads | NoTLS | NoExceptions );
+            AssertEx::NtSuccess( mapped.status );
+            AssertEx::IsNotNull( mapped.result().get() );
+            AssertEx::IsTrue( proc.remote().getExecThread()->id() == loopThread.result()->id(),
+                L"Hijack did not select the crafted loop thread" );
+
+            // A corrupted flags restore faulted the hijacked thread after the attach signaled; the
+            // detach then cannot run on it, so a clean unmap proves the flags were restored intact.
+            AssertEx::NtSuccess( proc.mmap().UnmapAllModules() );
+        }
+
         // A stable, unpatched prefix of MExcept::_handler64: the CreateVEH stub only rewrites the
         // 0xDEADBEEF... module-table placeholders that come after it, so this run is a reliable
         // signature of a registered x64 vectored handler in the target. The 0x63 0x73 0x6D 0xE0
@@ -266,15 +386,13 @@ namespace Testing
             AssertEx::NtSuccess( detached.status );
             AssertEx::AreEqual<DWORD>( DLL_PROCESS_DETACH, detached.result(), L"Earlier image never detached" );
 
-            // Inverse direction, WOW64 targets only: an earlier NoThreads image keeps its hijacked
-            // execution thread and no worker thread after a failed default MapImage, then unmaps
-            // cleanly. On a native x64 target the attach and the unmap detach run through the
-            // ExecInAnyThread hijack path, which hits a pre-existing thread-quiescence race in the
-            // RPC codecave (TODO "Prove hijacked-thread quiescence before reusing the RPC codecave");
-            // skip native targets until that is fixed. The helper's main thread stays suspended, so
-            // give the hijack a user-mode loop thread to run on.
-            if (!proc.core().isWow64())
-                return;
+            // Inverse direction: an earlier NoThreads image keeps its hijacked execution thread and
+            // no worker thread after a failed default MapImage, then unmaps cleanly. On a native x64
+            // target the attach and the unmap detach both run through the ExecInAnyThread hijack
+            // path; a wrong flags restore in the x64 stub corrupted the hijacked thread there (with
+            // an unaligned trampoline stack as a second latent fault), so the block was WOW64-only.
+            // Both are fixed now, so it runs on native x64 too. The helper's main thread stays
+            // suspended, so give the hijack a user-mode loop thread to run on.
 
             AssertEx::NtSuccess( reason->Write<DWORD>( 0, 0 ) );
             auto loopCode = proc.memory().Allocate( 0x1000, PAGE_EXECUTE_READWRITE );
@@ -305,6 +423,10 @@ namespace Testing
             region = { };
             AssertEx::NtSuccess( proc.memory().Query( noThreadsBase, &region ) );
             AssertEx::AreEqual<DWORD>( MEM_FREE, static_cast<DWORD>(region.State), L"NoThreads image memory after unmap" );
+
+            auto inverseDetached = proc.memory().Read<DWORD>( reason->ptr() );
+            AssertEx::NtSuccess( inverseDetached.status );
+            AssertEx::AreEqual<DWORD>( DLL_PROCESS_DETACH, inverseDetached.result(), L"NoThreads image never detached on native x64" );
         }
 
         void MapFromFile( const std::wstring& hostPath, const std::wstring& dllPath )

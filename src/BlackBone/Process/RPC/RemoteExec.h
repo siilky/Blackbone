@@ -238,6 +238,17 @@ private:
     /// <returns>Status</returns>
     NTSTATUS CopyCode( PVOID pCode, size_t size );
 
+    /// <summary>
+    /// After an ExecInAnyThread call, wait until the hijacked thread has left every RPC codecave.
+    /// The stub signals the completion event from inside the codecave and only then restores the
+    /// saved registers and returns to the original instruction pointer, so the thread is still
+    /// executing injected code when the controller wakes. Returning or reusing a buffer before the
+    /// thread leaves lets a close succession of hijacked calls overwrite code still in use.
+    /// </summary>
+    /// <param name="thd">Hijacked thread the call ran on</param>
+    /// <returns>STATUS_SUCCESS once quiescent; a failure status on a context-read error or deadline</returns>
+    NTSTATUS WaitForCodecaveQuiescence( ThreadPtr& thd );
+
     void SwitchActiveBuffer()
     {
         // The ExecIn*() methods might return while the remote RPC code is still executing (it still has to
