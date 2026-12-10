@@ -90,7 +90,11 @@ bool NtLdr::CreateNTReference( NtLdrEntry& mod )
 
     // Insert into module graph
     if (mod.flags & Ldr_ModList)
-        CALL_64_86( x64Image, InsertTreeNode, mod.ldrPtr, mod );
+    {
+        NTSTATUS status = CALL_64_86( x64Image, InsertTreeNode, mod.ldrPtr, mod );
+        if (!NT_SUCCESS( status ))
+            return false;
+    }
 
     // Insert into LdrpHashTable
     if (mod.flags & Ldr_HashTable)
@@ -398,7 +402,7 @@ NTSTATUS NtLdr::RemoveInvertedFunctionTable( const ModuleData& mod )
 /// <param name="mod">Target module</param>
 /// <param name="noThread">Don't create new threads during remote call</param>
 /// <returns>Status code</returns>
-NTSTATUS NtLdr::UnloadTLS( const NtLdrEntry& mod, bool noThread /*= false*/ )
+NTSTATUS NtLdr::UnloadTLS( const NtLdrEntry& mod )
 {
     // No loader entry to free
     if (mod.ldrPtr == 0)
@@ -421,7 +425,8 @@ NTSTATUS NtLdr::UnloadTLS( const NtLdrEntry& mod, bool noThread /*= false*/ )
     _process.remote().AddReturnWithEvent( *a );
     a->GenEpilogue();
 
-    _process.remote().CreateRPCEnvironment( noThread ? Worker_UseExisting : Worker_CreateNew, true );
+    // The RPC environment is a precondition: the unmap flow that reaches UnloadTLS created it,
+    // and ExecInWorkerThread reports STATUS_INVALID_PARAMETER when it is absent (ADR 0001, rule 3).
     auto status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
     if (!NT_SUCCESS( status ))
         return status;
@@ -529,14 +534,14 @@ ptr_t NtLdr::InitW8Node( NtLdrEntry& mod )
 /// <param name="nodePtr">Node to insert</param>
 /// <param name="mod">Module data</param>
 template<typename T>
-void NtLdr::InsertTreeNode( ptr_t nodePtr, const NtLdrEntry& mod )
+NTSTATUS NtLdr::InsertTreeNode( ptr_t nodePtr, const NtLdrEntry& mod )
 {
     //
     // Module tree
     //
     auto root = _process.memory().Read<T>( _LdrpModuleIndexBase );
     if (!root)
-        return;
+        return root.status;
 
     auto LdrNodePtr = structBase( root.result(), &_LDR_DATA_TABLE_ENTRY_W8<T>::BaseAddressIndexNode );
     auto LdrNode = _process.memory().Read<_LDR_DATA_TABLE_ENTRY_W8<T>>( LdrNodePtr ).result( _LDR_DATA_TABLE_ENTRY_W8<T>() );
@@ -574,11 +579,11 @@ void NtLdr::InsertTreeNode( ptr_t nodePtr, const NtLdrEntry& mod )
             // pLdrNode->DdagNode->ReferenceCount++;
             auto Ddag = _process.memory().Read<_LDR_DDAG_NODE<T>>( LdrNode.DdagNode );
             if (!Ddag)
-                return;
+                return Ddag.status;
 
             Ddag->ReferenceCount++;
             _process.memory().Write( LdrNode.DdagNode, Ddag.result() );
-            return;
+            return STATUS_SUCCESS;
         }
     }
 
@@ -587,7 +592,7 @@ void NtLdr::InsertTreeNode( ptr_t nodePtr, const NtLdrEntry& mod )
     uint64_t result = 0;
     auto RtlRbInsertNodeEx = _process.modules().GetNtdllExport( "RtlRbInsertNodeEx", mod.type );
     if (!RtlRbInsertNodeEx)
-        return;
+        return RtlRbInsertNodeEx.status;
 
     a->GenPrologue();
     a->GenCall( RtlRbInsertNodeEx->procAddress,
@@ -605,8 +610,10 @@ void NtLdr::InsertTreeNode( ptr_t nodePtr, const NtLdrEntry& mod )
     if (!NT_SUCCESS( status ))
     {
         BLACKBONE_TRACE( "NtLdr: InsertTreeNode failed, status 0x%08x", status );
-        return;
+        return status;
     }
+
+    return STATUS_SUCCESS;
 }
 
 /// <summary>
@@ -866,9 +873,15 @@ bool NtLdr::FindLdrHeap()
 /// <param name="mod">Module data</param>
 /// <param name="noThread">Don't create new threads during unlink</param>
 /// <returns>true on success</returns>
-bool NtLdr::Unlink( const ModuleData& mod, bool noThread /*= false*/ )
+NTSTATUS NtLdr::Unlink( const ModuleData& mod )
 {
-    ptr_t ldrEntry = 0;
+    // UnlinkTreeNode runs in the worker RPC environment, but UnlinkFromLdr below rewrites the
+    // loader lists without it. Reject a missing environment up front so a precondition failure
+    // does not leave the module half-removed (ADR 0001, rule 3: report instead of acting on
+    // invalid state).
+    if (!_process.remote().getExecThread())
+        return STATUS_INVALID_PARAMETER;
+
     auto x64Image = mod.type == mt_mod64;
 
     // Reinitialize
@@ -876,13 +889,11 @@ bool NtLdr::Unlink( const ModuleData& mod, bool noThread /*= false*/ )
         Init( mod.type );
 
     // Unlink from linked lists
-    ldrEntry = CALL_64_86( x64Image, UnlinkFromLdr, mod );
+    ptr_t ldrEntry = CALL_64_86( x64Image, UnlinkFromLdr, mod );
 
     // Unlink from graph
     // TODO: Unlink from _LdrpMappingInfoIndex. Still can't decide if it is required.
-    ldrEntry = CALL_64_86( x64Image, UnlinkTreeNode, mod, ldrEntry, noThread );
-
-    return ldrEntry != 0;
+    return CALL_64_86( x64Image, UnlinkTreeNode, mod, ldrEntry );
 }
 
 /// <summary>
@@ -973,17 +984,18 @@ void NtLdr::UnlinkListEntry( ptr_t pListLink )
 /// <param name="noThread">Don't create new threads during unlink</param>
 /// <returns>Address of removed record</returns>
 template<typename T>
-ptr_t NtLdr::UnlinkTreeNode( const ModuleData& mod, ptr_t ldrEntry, bool noThread /*= false*/ )
+NTSTATUS NtLdr::UnlinkTreeNode( const ModuleData& mod, ptr_t ldrEntry )
 {
+    // Nothing was found in the loader lists, so there is no tree node to remove
     if (ldrEntry == 0)
-        return ldrEntry;
+        return STATUS_NOT_FOUND;
 
     auto a = AsmFactory::GetAssembler( mod.type );
     uint64_t result = 0;
 
     auto RtlRbRemoveNode = _process.modules().GetNtdllExport( "RtlRbRemoveNode" );
     if (!RtlRbRemoveNode)
-        return 0;
+        return RtlRbRemoveNode.status;
 
     a->GenPrologue();
     a->GenCall( RtlRbRemoveNode->procAddress,
@@ -995,15 +1007,16 @@ ptr_t NtLdr::UnlinkTreeNode( const ModuleData& mod, ptr_t ldrEntry, bool noThrea
     _process.remote().AddReturnWithEvent( *a );
     a->GenEpilogue();
 
-    _process.remote().CreateRPCEnvironment( noThread ? Worker_UseExisting : Worker_CreateNew, true );
+    // The RPC environment is a precondition; ExecInWorkerThread reports STATUS_INVALID_PARAMETER
+    // when it is absent instead of this code creating one implicitly (ADR 0001, rule 3).
     auto status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
     if (!NT_SUCCESS( status ))
     {
         BLACKBONE_TRACE( "NtLdr: UnlinkTreeNode failed, status 0x%08x", status );
-        return 0;
+        return status;
     }
 
-    return ldrEntry;
+    return STATUS_SUCCESS;
 }
 
 }

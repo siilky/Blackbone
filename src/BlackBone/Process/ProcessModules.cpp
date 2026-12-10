@@ -550,12 +550,12 @@ NTSTATUS ProcessModules::Unload( const ModuleDataPtr& hMod )
 /// <returns>true on success</returns>
 bool ProcessModules::Unlink( const ModuleDataPtr& mod )
 {
-    return mod && _proc.nativeLdr().Unlink( *mod );
+    return mod && NT_SUCCESS( _proc.nativeLdr().Unlink( *mod ) );
 }
 
 bool ProcessModules::Unlink( const ModuleData& mod )
 {
-    return _proc.nativeLdr().Unlink( mod );
+    return NT_SUCCESS( _proc.nativeLdr().Unlink( mod ) );
 }
 
 /// <summary>

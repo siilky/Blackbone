@@ -233,6 +233,32 @@ namespace Testing
             AssertEx::IsZero( entry.ldrPtr );
         }
 
+        TEST_METHOD( UnloadTlsWithoutEnvironment )
+        {
+            // UnloadTLS no longer creates its own RPC environment; without one the worker-thread
+            // call reports STATUS_INVALID_PARAMETER instead of silently spinning up a thread
+            NtLdrEntry entry;
+            entry.baseAddress = 0x10000;
+            entry.ldrPtr = 0x20000;     // non-zero so it passes the "no loader entry" guard
+            entry.type = sizeof( void* ) == sizeof( uint64_t ) ? mt_mod64 : mt_mod32;
+
+            AssertEx::AreEqual( STATUS_INVALID_PARAMETER, _proc.nativeLdr().UnloadTLS( entry ) );
+        }
+
+        TEST_METHOD( UnlinkWithoutEnvironment )
+        {
+            // Unlink's tree removal needs the worker RPC environment. Without one Unlink reports
+            // the failure before touching the loader lists, even when a loader entry is present,
+            // instead of half-unlinking the module and failing midway.
+            NtLdrEntry entry;
+            entry.baseAddress = 0x10000;
+            entry.size = 0x1000;
+            entry.ldrPtr = 0x20000;     // a loader entry is present; Unlink must still refuse without RPC
+            entry.type = sizeof( void* ) == sizeof( uint64_t ) ? mt_mod64 : mt_mod32;
+
+            AssertEx::AreEqual( STATUS_INVALID_PARAMETER, _proc.nativeLdr().Unlink( entry ) );
+        }
+
     private:
         Process _proc;
     };

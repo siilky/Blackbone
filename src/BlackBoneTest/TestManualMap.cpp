@@ -156,7 +156,46 @@ namespace Testing
             AssertEx::IsFalse( FindInvertedTableEntry( proc, mt_mod32, entry.baseAddress, synthDir ) );
         }
 
+        TEST_METHOD( FailedTreeInsertionFailsReference32 )
+        {
+            FailedTreeInsertionFailsReference( GetTestHelperHost32(), mt_mod32 );
+        }
+
+        TEST_METHOD( FailedTreeInsertionFailsReference64 )
+        {
+            FailedTreeInsertionFailsReference( GetTestHelperHost64(), mt_mod64 );
+        }
+
     private:
+        void FailedTreeInsertionFailsReference( const std::wstring& host, eModType type )
+        {
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( host, true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+            AssertEx::NtSuccess( proc.remote().CreateRPCEnvironment( Worker_CreateNew, true ) );
+
+            auto& ldr = proc.nativeLdr();
+            AssertEx::IsTrue( ldr.Init( type ) );
+
+            // Force the module-tree insertion to fail while the loader-heap allocation still
+            // succeeds: an unreadable module index base makes InsertTreeNode fail after
+            // CreateNTReference has already allocated the loader entry. Reaching this path in
+            // production needs a broken ntdll, so the test invalidates the index base directly.
+            ldr._LdrpModuleIndexBase = 0x1;
+
+            auto img = proc.memory().Allocate( 0x1000, PAGE_READWRITE );
+            AssertEx::NtSuccess( img.status );
+
+            NtLdrEntry entry = { };
+            entry.baseAddress = img->ptr();
+            entry.size = 0x1000;
+            entry.type = type;
+            entry.flags = Ldr_ModList;
+
+            AssertEx::IsFalse( ldr.CreateNTReference( entry ) );
+            AssertEx::IsNotZero( entry.ldrPtr );
+        }
+
         void EarlierImageSurvivesFailedMap( const std::wstring& hostPath, const std::wstring& dllPath )
         {
             Process& proc = _proc;

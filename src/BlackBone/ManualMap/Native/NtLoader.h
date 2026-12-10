@@ -7,6 +7,8 @@
 #include "../../Include/Macro.h"
 #include "../../Include/CallResult.h"
 
+namespace Testing { class ManualMapping; }
+
 namespace blackbone
 {
 enum LdrRefFlags
@@ -111,17 +113,15 @@ public:
     /// Free static TLS
     /// </summary>
     /// <param name="mod">Target module</param>
-    /// <param name="noThread">Don't create new threads during remote call</param>
     /// <returns>Status code</returns>
-    BLACKBONE_API NTSTATUS UnloadTLS( const NtLdrEntry& mod, bool noThread = false );
+    BLACKBONE_API NTSTATUS UnloadTLS( const NtLdrEntry& mod );
 
     /// <summary>
     /// Unlink module from Ntdll loader
     /// </summary>
     /// <param name="mod">Module data</param>
-    /// <param name="noThread">Don't create new threads during unlink</param>
-    /// <returns>true on success</returns>
-    BLACKBONE_API bool Unlink( const ModuleData& mod, bool noThread = false );
+    /// <returns>Status code</returns>
+    BLACKBONE_API NTSTATUS Unlink( const ModuleData& mod );
 private:
 
     /// <summary>
@@ -166,8 +166,9 @@ private:
     /// </summary>
     /// <param name="nodePtr">Node to insert</param>
     /// <param name="mod">Module data</param>
+    /// <returns>Status code</returns>
     template<typename T>
-    void InsertTreeNode( ptr_t nodePtr, const NtLdrEntry& mod );
+    NTSTATUS InsertTreeNode( ptr_t nodePtr, const NtLdrEntry& mod );
 
     /// <summary>
     /// Insert entry into LdrpHashTable[]
@@ -246,13 +247,17 @@ private:
     /// </summary>
     /// <param name="mod">Module data</param>
     /// <param name="ldrEntry">Module LDR entry</param>
-    /// <param name="noThread">Don't create new threads during unlink</param>
-    /// <returns>Address of removed record</returns>
+    /// <returns>Status code</returns>
     template<typename T>
-    ptr_t UnlinkTreeNode( const ModuleData& mod, ptr_t ldrEntry, bool noThread = false );
+    NTSTATUS UnlinkTreeNode( const ModuleData& mod, ptr_t ldrEntry );
 
     NtLdr( const NtLdr& ) = delete;
     NtLdr& operator =( const NtLdr& ) = delete;
+
+    // Lets the manual-map test suite invalidate loader-discovery state (e.g. the module index
+    // base) so it can drive an InsertTreeNode failure after the loader heap allocation already
+    // succeeded; this path is otherwise reachable only through a broken ntdll.
+    friend class ::Testing::ManualMapping;
 
 private:
     class Process& _process;                // Process memory routines

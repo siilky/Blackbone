@@ -543,10 +543,11 @@ call_result_t<ModuleDataPtr> MMap::FindOrMapModule(
 /// <returns>Status code</returns>
 NTSTATUS MMap::UnmapAllModules()
 {
-    // Cleanup runs to the end for every image; the first teardown failure — exception teardown
-    // or static TLS release — is reported. Only images whose static TLS entry was registered are
-    // released, so images without static TLS never load symbols. A missing loader pointer
-    // (STATUS_INVALID_ADDRESS) is not an error.
+    // Cleanup runs to the end for every image; the first teardown failure in execution order —
+    // a DLL_PROCESS_DETACH that did not run, exception-table removal, static TLS release, or the
+    // final removal of the shared vectored handler — is reported. Only images whose static TLS
+    // entry was registered are released, so images without static TLS never load symbols. A
+    // missing loader pointer (STATUS_INVALID_ADDRESS) is not an error.
     NTSTATUS result = STATUS_SUCCESS;
 
     for (auto img = _images.rbegin(); img != _images.rend(); ++img)
@@ -554,8 +555,11 @@ NTSTATUS MMap::UnmapAllModules()
         auto pImage = *img;
         BLACKBONE_TRACE( L"ManualMap: Unmapping image '%ls'", pImage->ldrEntry.name.c_str() );
 
-        // Call main
-        RunModuleInitializers( pImage, DLL_PROCESS_DETACH );
+        // Call main. A detach that did not run still frees the image below (best-effort), but the
+        // failure is reported so the caller learns the module was torn down without its detach.
+        NTSTATUS detachStatus = RunModuleInitializers( pImage, DLL_PROCESS_DETACH ).status;
+        if (!NT_SUCCESS( detachStatus ) && NT_SUCCESS( result ))
+            result = detachStatus;
 
         // Drop this image's per-image exception function table; the shared VEH outlives the loop.
         // Teardown still frees the image below on failure (best-effort), but a failed removal of
@@ -588,8 +592,11 @@ NTSTATUS MMap::UnmapAllModules()
 
     // Every image has detached with the shared handler still registered. Remove it once now, while
     // the worker is up, before Cleanup. The codecave and table are own=false, so only this orderly
-    // teardown frees them; a failed MapImage leaves them for the images that stayed mapped.
-    _expMgr.RemoveVEH( _process );
+    // teardown frees them; a failed MapImage leaves them for the images that stayed mapped. A
+    // handler whose removal did not run keeps its allocation, and the failure is reported here.
+    NTSTATUS vehStatus = _expMgr.RemoveVEH( _process );
+    if (!NT_SUCCESS( vehStatus ) && NT_SUCCESS( result ))
+        result = vehStatus;
 
     Cleanup();
     return result;
