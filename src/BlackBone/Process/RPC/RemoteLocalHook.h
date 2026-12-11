@@ -114,6 +114,14 @@ private:
 
     uint8_t GenerateJump( uint8_t* code, ptr_t toAddr, ptr_t fromAddr, bool x64 ) const;
 
+    /// <summary>
+    /// Write code into the target, making each spanned page writable and restoring its own original
+    /// protection afterward, then flushing the instruction cache. A jump straddling a page boundary
+    /// may cover pages with different protections; restoring one saved value to the whole span would
+    /// clobber the others.
+    /// </summary>
+    NTSTATUS WriteCodeWithProtection( ptr_t address, size_t size, const void* data );
+
 private:
     class Process& _process;
     HookCtx _ctx;

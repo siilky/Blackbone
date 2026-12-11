@@ -121,74 +121,72 @@ call_result_t<MemBlock> MemBlock::AllocateClosest(
     if(process.protectionCasting() == MemProtectionCasting::useDep)
         finalProt = CastProtection( protection, process.core().DEP() );
 
-    NTSTATUS status = STATUS_SUCCESS;
-
-    uint32_t pageSize = process.core().native()->pageSize();
-    ptr_t alignedSize = Align( size, pageSize );
-
     SYSTEM_INFO sinfo;
-    GetNativeSystemInfo(&sinfo);
+    GetNativeSystemInfo( &sinfo );
+
+    // A reservation rounds its base down to the allocation granularity, so probe granularity-aligned
+    // addresses and step by a granularity-aligned span. Probing page-aligned addresses let the
+    // rounded base collide with adjacent reservations (STATUS_CONFLICTING_ADDRESSES); combined with a
+    // failed allocation that did not advance the scan, that spun this loop forever wherever the
+    // collision was unavoidable (seen on WoW64, whose address-space layout makes it reachable).
+    const DWORD granularity = sinfo.dwAllocationGranularity;
+    const ptr_t alignedSize = Align( size, granularity );
+
+    const ptr_t leftLimit = (ptr_t)sinfo.lpMinimumApplicationAddress;
+    const ptr_t rightLimit = (ptr_t)sinfo.lpMaximumApplicationAddress;
 
     MemBlock buf;
 
-    ptr_t leftLimit = (ptr_t) sinfo.lpMinimumApplicationAddress;
-    ptr_t rightLimit = (ptr_t) sinfo.lpMaximumApplicationAddress;
-
-    ptr_t right = (desired / pageSize) * pageSize;
+    ptr_t right = (desired / granularity) * granularity;
     ptr_t left = right - alignedSize;
 
     MEMORY_BASIC_INFORMATION64 minfo;
 
     while (left != 0)
     {
-    	if (desired-left < right-desired  &&  left >= leftLimit  &&  left != 0)
-    	{
-    		// Look to the left
-    		if (process.core().native()->VirtualQueryExT( left, &minfo ))
-				break;
+        if (desired - left < right - desired  &&  left >= leftLimit  &&  left != 0)
+        {
+            // Look to the left
+            if (process.core().native()->VirtualQueryExT( left, &minfo ))
+                break;
 
-    		if (minfo.State == MEM_FREE  &&  minfo.RegionSize >= size)
-    		{
-    			status = process.core().native()->VirtualAllocExT( left, size, MEM_RESERVE | MEM_COMMIT, finalProt );
-				if (NT_SUCCESS( status ))
-				{
-					buf = MemBlock( &process, left, size, protection, own );
-					break;
-				}
-    		}
-    		else
-    		{
-    			left = minfo.AllocationBase - alignedSize;
-    		}
-    	}
-    	else if (right < rightLimit)
-    	{
-    		// Look to the right
-    		if (process.core().native()->VirtualQueryExT( right, &minfo ))
-    			break;
+            if (minfo.State == MEM_FREE  &&  minfo.RegionSize >= size  &&
+                NT_SUCCESS( process.core().native()->VirtualAllocExT( left, size, MEM_RESERVE | MEM_COMMIT, finalProt ) ))
+            {
+                buf = MemBlock( &process, left, size, protection, own );
+                break;
+            }
 
-    		if (minfo.State == MEM_FREE  &&  minfo.RegionSize >= size)
-    		{
-    			status = process.core().native()->VirtualAllocExT( right, size, MEM_RESERVE | MEM_COMMIT, finalProt );
-    			if (NT_SUCCESS( status ))
-    			{
-    				buf = MemBlock( &process, right, size, protection, own );
-    				break;
-    			}
-    		}
-    		else
-    		{
-    			right = minfo.BaseAddress + minfo.RegionSize;
-    		}
-    	}
-    	else
-    	{
-    		break;
-    	}
+            // Occupied, too small, or the reservation failed: step below this region, granularity
+            // aligned, so the scan always advances. A free region reports AllocationBase 0, so the
+            // step is taken from BaseAddress; guard the floor so the unsigned subtraction cannot wrap.
+            const ptr_t base = (minfo.BaseAddress / granularity) * granularity;
+            left = (base > alignedSize  &&  base - alignedSize > leftLimit) ? base - alignedSize : 0;
+        }
+        else if (right < rightLimit)
+        {
+            // Look to the right
+            if (process.core().native()->VirtualQueryExT( right, &minfo ))
+                break;
+
+            if (minfo.State == MEM_FREE  &&  minfo.RegionSize >= size  &&
+                NT_SUCCESS( process.core().native()->VirtualAllocExT( right, size, MEM_RESERVE | MEM_COMMIT, finalProt ) ))
+            {
+                buf = MemBlock( &process, right, size, protection, own );
+                break;
+            }
+
+            // Step above this region, rounded up to the allocation granularity.
+            right = ((minfo.BaseAddress + minfo.RegionSize) + granularity - 1) / granularity * granularity;
+        }
+        else
+        {
+            break;
+        }
     }
 
     if (!buf.valid())
-    	return MemBlock::Allocate( process, size, desired, protection, own );
+        return MemBlock::Allocate( process, size, desired, protection, own );
     return buf;
 }
 
@@ -279,8 +277,11 @@ NTSTATUS MemBlock::MemBlockImpl::Free( size_t size /*= 0 */ )
     NTSTATUS status = _physical ? Driver().FreeMem( _memory->core().pid(), _ptr, size, MEM_RELEASE ) :
         _memory->Free( _ptr, size, size == 0 ? MEM_RELEASE : MEM_DECOMMIT );
 
+    // Return the status the free call produced. The WoW64 path gets it straight from the
+    // NtFreeVirtualMemory syscall without touching the thread's last-status slot, so reading
+    // LastNtStatus() there would report a stale value instead of the real free error.
     if (!NT_SUCCESS( status ))
-        return LastNtStatus();
+        return status;
 
     if (size == 0)
     {

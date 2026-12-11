@@ -155,16 +155,9 @@ NTSTATUS RemoteLocalHook::SetHook( ptr_t address, asmjit::x86::Assembler& hook )
 		reinterpret_cast<LPCVOID>( _hookData.ptr() ),
 		static_cast<SIZE_T>( _ctx.thunkAddr + _ctx.origCodeSize + jmpBackCodeSize - _hookData.ptr() ) );
 
-	DWORD flOld = 0;
-	mem.Protect( address, _ctx.hookJumpCodeSize, PAGE_EXECUTE_READWRITE, &flOld );
-	status = mem.Write( address, _ctx.hookJumpCodeSize, _ctx.hookJumpCode );
-	mem.Protect( address, _ctx.hookJumpCodeSize, flOld );
-
+	status = WriteCodeWithProtection( address, _ctx.hookJumpCodeSize, _ctx.hookJumpCode );
 	if (NT_SUCCESS( status ))
-	{
-		FlushInstructionCache( _process.core().handle(), reinterpret_cast<LPCVOID>( address ), _ctx.hookJumpCodeSize );
 		_hooked = true;
-	}
 
 	return status;
 }
@@ -186,15 +179,9 @@ NTSTATUS RemoteLocalHook::Disable()
 	// Restore only the bytes the hook jump overwrote. origCode holds the full displaced
 	// prologue, but only its first hookJumpCodeSize bytes were patched into the target;
 	// writing origCodeSize bytes here could spill into the next, possibly read-only, page.
-	DWORD flOld = 0;
-	_process.memory().Protect( _ctx.address, _ctx.hookJumpCodeSize, PAGE_EXECUTE_READWRITE, &flOld );
-	NTSTATUS status = _process.memory().Write( _ctx.address, _ctx.hookJumpCodeSize, _ctx.origCode );
-	_process.memory().Protect( _ctx.address, _ctx.hookJumpCodeSize, flOld );
-
+	NTSTATUS status = WriteCodeWithProtection( _ctx.address, _ctx.hookJumpCodeSize, _ctx.origCode );
 	if (!NT_SUCCESS( status ))
 		return status;
-
-	FlushInstructionCache( _process.core().handle(), reinterpret_cast<LPCVOID>( _ctx.address ), _ctx.hookJumpCodeSize );
 
 	_hooked = false;
 	return STATUS_SUCCESS;
@@ -206,16 +193,21 @@ NTSTATUS RemoteLocalHook::Free()
 	if (_hooked)
 		return STATUS_INVALID_DEVICE_STATE;
 
-	NTSTATUS status = STATUS_SUCCESS;
 	if (_hookData.valid())
 	{
-		status = _hookData.Free();
+		// On a failed release keep the block owned and the preparation intact: resetting _hookData
+		// would drop the remote pointer while MemBlock's destructor still retries the release, so the
+		// status returned here could disagree with the eventual outcome. The caller still owns the block.
+		NTSTATUS status = _hookData.Free();
+		if (!NT_SUCCESS( status ))
+			return status;
+
 		_hookData = MemBlock();
 	}
 
 	_prepared = false;
 	_ctx = HookCtx{};
-	return status;
+	return STATUS_SUCCESS;
 }
 
 void RemoteLocalHook::Release()
@@ -332,7 +324,10 @@ uint8_t RemoteLocalHook::GenerateJump( uint8_t* code, ptr_t toAddr, ptr_t fromAd
 
 	int64_t relJmp = toAddr >= fromAddr ? (int64_t) (toAddr-fromAddr) : -(int64_t)(fromAddr-toAddr);
 
-	if (x64  &&  _abs64( relJmp ) > INT32_MAX)
+	// A near jmp encodes rel32 = relJmp - 5 (relative to the instruction's end). Pick the far path
+	// from that encoded displacement, not from |relJmp|: a relJmp within INT32_MAX whose - 5
+	// underflows int32 (e.g. -0x7FFFFFFC) would otherwise be encoded near and wrap to a wrong target.
+	if (x64 && (relJmp - 5 < INT32_MIN || relJmp - 5 > INT32_MAX))
 	{
 		switch (_jumpStrategy)
 		{
@@ -347,7 +342,10 @@ uint8_t RemoteLocalHook::GenerateJump( uint8_t* code, ptr_t toAddr, ptr_t fromAd
 			*code = 0x68;
 			*((uint32_t*) (code+1)) = (uint32_t) (toAddr & 0xFFFFFFFF);
 
-			if ((toAddr >> 32) != 0)
+			// Use the 6-byte push/ret only when the destination fits a sign-extended push imm32,
+			// i.e. bit 31 is clear. With bit 31 set (0x80000000-0xFFFFFFFF) push sign-extends the low
+			// dword to 0xFFFFFFFF`xxxxxxxx, so emit the high-dword fixup to overwrite it to the real value.
+			if ((toAddr >> 31) != 0)
 			{
 				// mov [rsp+4], toAddr[32:63]
 				*((uint32_t*) (code+5)) = 0x042444C7;
@@ -406,6 +404,52 @@ uint8_t RemoteLocalHook::GenerateJump( uint8_t* code, ptr_t toAddr, ptr_t fromAd
 
 	assert(size <= sizeof(_ctx.hookJumpCode));
 	return static_cast<uint8_t>(size);
+}
+
+NTSTATUS RemoteLocalHook::WriteCodeWithProtection( ptr_t address, size_t size, const void* data )
+{
+	auto& mem = _process.memory();
+
+	// Capture the original protection of every region the write spans before changing any of them.
+	// A jump is at most MaxHookJumpCodeLen bytes while a page is far larger, so it straddles at most
+	// one page boundary and therefore touches at most two protection regions.
+	struct ProtRegion { ptr_t base; size_t size; DWORD prot; };
+	ProtRegion regions[2];
+	size_t count = 0;
+
+	ptr_t cur = address;
+	const ptr_t end = address + size;
+	while (cur < end)
+	{
+		if (count >= _countof( regions ))
+			return STATUS_NOT_SUPPORTED;
+
+		MEMORY_BASIC_INFORMATION64 mbi = { 0 };
+		NTSTATUS status = mem.Query( cur, &mbi );
+		if (!NT_SUCCESS( status ))
+			return status;
+
+		const ptr_t regionEnd = mbi.BaseAddress + mbi.RegionSize;
+		regions[count++] = { cur, static_cast<size_t>( (end < regionEnd ? end : regionEnd) - cur ), mbi.Protect };
+		cur = regionEnd;
+	}
+
+	NTSTATUS status = mem.Protect( address, size, PAGE_EXECUTE_READWRITE );
+	if (!NT_SUCCESS( status ))
+		return status;
+
+	status = mem.Write( address, size, data );
+
+	// Restore each spanned region to its own protection, even on a failed write. The write status is
+	// the operation's result and drives the hooked/removed state, so a best-effort restore or flush
+	// failure must not override it.
+	for (size_t i = 0; i < count; i++)
+		mem.Protect( regions[i].base, regions[i].size, regions[i].prot );
+
+	if (NT_SUCCESS( status ))
+		FlushInstructionCache( _process.core().handle(), reinterpret_cast<LPCVOID>( address ), static_cast<SIZE_T>( size ) );
+
+	return status;
 }
 
 }

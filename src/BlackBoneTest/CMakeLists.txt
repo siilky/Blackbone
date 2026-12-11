@@ -16,6 +16,7 @@ add_library(BlackBoneTest MODULE
     TestPatternScan.cpp
     TestRemoteCall.cpp
     TestRemoteHook.cpp
+    TestRemoteLocalHook.cpp
     TestRemoteMemory.cpp
     TestSymbols.cpp
     TestSyscall.cpp)
