@@ -16,6 +16,7 @@ RemoteExec::RemoteExec( Process& proc )
     , _threads( _process.threads() )
     , _hWaitEvent( NULL )
     , _currentBufferIdx( 0 )
+    , _hijackStranded( false )
 {
 }
 
@@ -227,6 +228,9 @@ NTSTATUS RemoteExec::ExecInAnyThread( PVOID pCode, size_t size, uint64_t& callRe
     if (_hWaitEvent)
         ResetEvent( _hWaitEvent );
 
+    // Reflects only this dispatch: set again below if the thread cannot be proven out of the codecave.
+    _hijackStranded = false;
+
     if (!thd->Suspend())
         return LastNtStatus();
 
@@ -334,21 +338,45 @@ NTSTATUS RemoteExec::ExecInAnyThread( PVOID pCode, size_t size, uint64_t& callRe
     }
 
     thd->Resume();
+
+    // Only a dispatched call reached the codecave: SetContext pointed the thread at the trampoline.
+    // A pre-dispatch failure (finalization, buffer write, or SetContext) left the thread at its
+    // original instruction pointer, so there is nothing to wait for or reclaim.
     if (NT_SUCCESS( status ))
     {
         const DWORD waitResult = WaitForSingleObject( _hWaitEvent, 20 * 1000 );
-        status = _userData[_currentBufferIdx].Read( INTRET_OFFSET, callResult );
 
         // The stub signals the event from inside the codecave and only afterwards restores the
-        // registers and jumps back, so once it has signaled the thread is still running injected
-        // code. Prove it has left every RPC codecave before returning, or a close succession of
-        // hijacked calls overwrites a buffer the thread has not yet left (the two-buffer rotation
-        // hides only a single call of that succession). Gate only on an actual signal: a timeout
-        // means the thread never left the codecave, and forcing a failure would let the caller roll
-        // back and free the codecave under a thread still executing it. The timeout keeps its prior
-        // handling, tracked for ExecInWorkerThread in the NtLdr RPC-environment TODO.
-        if (waitResult == WAIT_OBJECT_0 && NT_SUCCESS( status ))
+        // registers and jumps back, so a signal does not yet mean the thread has left injected code.
+        // Prove it has left every RPC codecave. A timeout means the stub never signaled: the thread
+        // is stranded in the injected call chain, which is a failure, and the codecave must stay
+        // mapped under it.
+        if (waitResult == WAIT_OBJECT_0)
             status = WaitForCodecaveQuiescence( thd );
+        else
+            status = (waitResult == WAIT_TIMEOUT) ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
+
+        if (NT_SUCCESS( status ))
+        {
+            // The outer trampoline writes INTRET_OFFSET immediately before its own event signal, but
+            // the inner initializer blob signals first and can wake the wait above before that write
+            // lands. Quiescence proves the trampoline ran to completion, so the slot is read only now.
+            status = _userData[_currentBufferIdx].Read( INTRET_OFFSET, callResult );
+        }
+        else
+        {
+            // The thread was not proven out of the codecave. Disown the buffers it is running in so
+            // the environment reset on the failing-map path leaks them instead of freeing memory the
+            // stranded thread may still execute (it reads _userData and resumes in _userCode when it
+            // finally returns). The other ping-pong buffer stays owned: the previous successful call
+            // proved the thread had left it. Flag the stranding so a caller tearing the environment
+            // down also disowns its own blocks the injected blob references (see hijackThreadStranded).
+            _hijackStranded = true;
+            _userCode[_currentBufferIdx].Release();
+            _userCode[_currentBufferIdx].Reset();
+            _userData[_currentBufferIdx].Release();
+            _userData[_currentBufferIdx].Reset();
+        }
     }
 
     SwitchActiveBuffer();
@@ -855,6 +883,7 @@ void RemoteExec::reset()
     _userData[0].Reset();
     _userData[1].Reset();
     _workerCode.Reset();
+    _hijackStranded = false;
 }
 
 }

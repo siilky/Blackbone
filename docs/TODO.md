@@ -14,7 +14,6 @@
 - [Fail `RemoteLocalHook` hooks whose displaced prologue cannot be copied](#fail-remotelocalhook-hooks-whose-displaced-prologue-cannot-be-copied)
 - [Zero-extend host pointers passed to 64-bit code from an x86 host](#zero-extend-host-pointers-passed-to-64-bit-code-from-an-x86-host)
 - [Two-phase lifecycle and WoW64 fixes for `RemoteLocalHook`](#two-phase-lifecycle-and-wow64-fixes-for-remotelocalhook)
-- [Reclaim the RPC codecave only after the hijacked thread has left it](#reclaim-the-rpc-codecave-only-after-the-hijacked-thread-has-left-it)
 
 ## Verify the activation context path for x64 images in WOW64 targets
 
@@ -125,9 +124,3 @@ Landed: `NtLdr::InsertTreeNode` returns `NTSTATUS` and `CreateNTReference` propa
   - chaining a second `RemoteLocalHook` over an already-installed 5-byte `0xE9` relocates the prior jump target accurately, including across a greater-than-2 GiB 32-bit VA distance on WoW64;
   - `Disable()` restores the exact 5-byte prologue and flushes the instruction cache while keeping `[blockAddress(), blockAddress() + blockSize())` allocated and executable; `Free()` fails while still hooked and frees the block after `Disable()`; `Release()` leaves both active and disabled blocks mapped when `RemoteLocalHook` is destroyed;
   - a function shorter than 5 bytes before `ret` / `int3` / an invalid opcode fails `PrepareHook` / `SetHook` instead of patching past the function end.
-
-## Reclaim the RPC codecave only after the hijacked thread has left it
-
-- **Problem**: `RemoteExec::ExecInAnyThread` now proves the hijacked thread has left every `_userCode` buffer, but only on the success-return path. Two paths still reclaim a codecave the thread may be executing. On a wait timeout the thread never signaled and is stranded in the codecave; `ExecInAnyThread` reads the possibly-stale `INTRET_OFFSET` slot and returns its status, and `WAIT_TIMEOUT` passes `NT_SUCCESS`, so a timeout is reported as success — the same masking the [Report missing RPC environments in `NtLdr`](#report-missing-rpc-environments-in-ntldr) entry notes for `ExecInWorkerThread`. Mapping that timeout to a failure was tried and reverted: a first `MapImage` failure runs `MapImageInternal` → `failMap` → `Cleanup` → `RemoteExec::reset`, which frees both `_userCode` buffers while the stranded borrowed thread is still in one (`TerminateWorker` stops only the owned worker), so the thread resumes into freed memory. The same free-under-live-thread hazard exists when a later map step fails before the hijacked thread has left the codecave. Separately, the outer trampoline and the inner `RunModuleInitializers` blob both signal `_hWaitEvent` — the inner `AddReturnWithEvent` (at `ARGS_OFFSET`) fires before the outer one writes `INTRET_OFFSET` — so the controller can wake on the inner signal and read `INTRET_OFFSET` before the outer write publishes it; current map/unmap callers consume the initializer status, which limits the impact.
-- **Action**: coordinate codecave reclaim with hijacked-thread quiescence so a buffer the thread has not left is never freed (bring the thread out first, or defer the free until it is quiescent); only then map the `ExecInAnyThread` wait timeout to a failure. Fix the double-signal ordering so the result slot is read only after it is published.
-- **Done when**: a forced `ExecInAnyThread` timeout, and a later map step failing before the hijacked thread leaves the codecave, both avoid freeing a codecave the thread is still executing and are reported as failures, covered by a test on a native x64 target.

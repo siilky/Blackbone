@@ -195,6 +195,14 @@ public:
     BLACKBONE_API ThreadPtr getExecThread() { return _hijackThread ? _hijackThread : _workerThread; }
 
     /// <summary>
+    /// True if the most recent ExecInAnyThread left a hijacked thread stranded in a codecave (wait
+    /// timeout or quiescence deadline). Such a thread still runs the injected blob and dereferences
+    /// the target memory it uses when it finally resumes, so a caller tearing the environment down
+    /// must disown, not free, the blocks that blob touches. Cleared when the environment is reset.
+    /// </summary>
+    BLACKBONE_API bool hijackThreadStranded() const { return _hijackStranded; }
+
+    /// <summary>
     /// Restore execution thread state saved before a failed caller operation,
     /// stopping any worker thread created since that snapshot.
     /// </summary>
@@ -280,6 +288,7 @@ private:
     MemBlock  _userCode[2];     // Codecave for code execution
     MemBlock  _userData[2];     // Region to store copied structures and strings
     int       _currentBufferIdx;// Index of the currently used _userCode/_userData block. See SwitchActiveBuffer().
+    bool      _hijackStranded;  // Last ExecInAnyThread left a hijacked thread in a codecave. See hijackThreadStranded().
 };
 
 

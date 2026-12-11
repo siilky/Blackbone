@@ -81,6 +81,81 @@ namespace Testing
             EarlierImageSurvivesFailedMap( GetTestHelperHost64(), GetTestHelperDll64() );
         }
 
+        // A hijacked thread stranded in the codecave must never have the memory it still references
+        // freed under it. The injected DllMain spins on a gate and never returns, so ExecInAnyThread's
+        // wait times out: the attach fails, and the failing-map teardown (Cleanup -> RemoteExec::reset)
+        // reclaims the environment while the borrowed thread is still inside the injected call chain.
+        // This covers both the timeout reported as a failure and a later map step reclaiming memory
+        // before the thread left it. When the gate is released the thread runs the rest of the blob -
+        // which reads MMap's activation-context block (RtlDeactivateActivationContext) and the RPC
+        // buffers, then jumps back - so a clean resume proves both the codecave buffers and _pAContext
+        // were disowned rather than freed. The DLL carries a manifest, so the activation context is
+        // created and exercised; mapping without NoSxS is deliberate.
+        TEST_METHOD( ReclaimCodecaveWaitsForStrandedHijackThread64 )
+        {
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( GetTestHelperHost64(), true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+
+            // Native x64 hijack path only; x86 targets take the WOW64 trampoline.
+            if (proc.core().isWow64())
+                return;
+
+            auto gate = proc.memory().Allocate( sizeof( DWORD ), PAGE_READWRITE );
+            AssertEx::NtSuccess( gate.status );
+            AssertEx::NtSuccess( gate->Write<DWORD>( 0, 0 ) );
+
+            auto [buf, size] = GetFileData( GetTestHelperDll64() );
+            AssertEx::IsNotZero( size );
+            pe::PEImage fixture;
+            AssertEx::NtSuccess( fixture.Load( buf.get(), size, true ) );
+            const auto entryPoint = fixture.ResolveRVAToVA( static_cast<uintptr_t>(fixture.entryPoint( 0 )) );
+            AssertEx::IsNotZero( entryPoint );
+
+            // Entry stub: spin while the gate is zero, then return TRUE. DllMain never returns while
+            // the gate holds, so the attach call never signals and the controller's wait times out.
+            using namespace asmjit::x86;
+            auto helper = AsmFactory::GetAssembler( fixture.mType() );
+            auto& code = *helper->assembler();
+            auto spin = code.new_label();
+            code.mov( rax, gate->ptr() );
+            code.bind( spin );
+            code.cmp( dword_ptr( rax ), 0 );
+            code.je( spin );
+            code.mov( eax, TRUE );
+            code.ret();
+            auto entryCode = IAsmHelper::Finalize( code, 0 );
+            AssertEx::NtSuccess( entryCode.status );
+            AssertEx::IsTrue( entryPoint + entryCode->size() <= reinterpret_cast<uintptr_t>(buf.get() + size) );
+            memcpy( reinterpret_cast<void*>(entryPoint), entryCode->data(), entryCode->size() );
+            fixture.Release();
+
+            // The helper's main thread stays suspended, so give the hijack a busy user-mode loop
+            // thread to run on.
+            auto loopCode = proc.memory().Allocate( 0x1000, PAGE_EXECUTE_READWRITE );
+            AssertEx::NtSuccess( loopCode.status );
+            const uint8_t jmpSelf[] = { 0xEB, 0xFE };
+            AssertEx::NtSuccess( loopCode->Write( 0, sizeof( jmpSelf ), jmpSelf ) );
+            auto loopThread = proc.threads().CreateNew( loopCode->ptr(), 0 );
+            AssertEx::NtSuccess( loopThread.status );
+            for (int i = 0; i < 100 && loopThread.result()->execTime() < 100000; ++i)
+                Sleep( 5 );
+
+            // The attach hijacks the loop thread and its DllMain spins on the gate, so the 20 s wait
+            // times out and the map fails. A stale success here would be the timeout masked as NT
+            // success.
+            auto mapped = proc.mmap().MapImage( size, buf.get(), false, NoThreads | NoTLS | NoExceptions );
+            AssertEx::IsFalse( NT_SUCCESS( mapped.status ), L"Stranded hijack timeout was reported as success" );
+            AssertEx::IsTrue( proc.valid(), L"Target died while the hijacked thread was still stranded" );
+
+            // Release the gate: DllMain returns, the thread runs the rest of the blob (deactivates the
+            // activation context, writes _userData, signals), then jumps back to its loop. If the
+            // codecave buffers or _pAContext had been freed, it would fault on reclaimed memory.
+            AssertEx::NtSuccess( gate->Write<DWORD>( 0, 1 ) );
+            Sleep( 1000 );
+            AssertEx::IsTrue( proc.valid(), L"Reclaimed codecave crashed the hijacked thread after it resumed" );
+        }
+
         // The native x64 ExecInAnyThread trampoline must present the injected call with a
         // 16-byte-aligned stack no matter where the hijacked thread was suspended. Park the hijack
         // target deliberately on a 16-byte boundary (rsp % 16 == 0) and have the injected DllMain

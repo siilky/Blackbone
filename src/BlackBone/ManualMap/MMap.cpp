@@ -1639,6 +1639,15 @@ void MMap::Cleanup()
     // Public Cleanup tears down the RPC environment and local tracking while leaving already-mapped
     // images running in the target, so their own=false shared VEH and module table stay registered
     // here; UnmapAllModules and failed initial mappings call RemoveVEH explicitly before Cleanup.
+    //
+    // A hijacked thread left stranded in the RPC codecave still dereferences the activation-context
+    // block when it resumes (RunModuleInitializers wraps DllMain with RtlActivate/DeactivateActivation-
+    // Context on _pAContext), so disown that block rather than let reset() free it under the thread.
+    // The image and the custom-argument buffer it also references are already own=false, so only the
+    // activation context needs this; the leak is bounded to this rare stranded-thread failure path.
+    if (_process.remote().hijackThreadStranded())
+        _pAContext.Release();
+
     reset();
     _process.remote().reset();
 }
