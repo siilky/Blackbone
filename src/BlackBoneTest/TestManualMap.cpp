@@ -81,6 +81,16 @@ namespace Testing
             EarlierImageSurvivesFailedMap( GetTestHelperHost64(), GetTestHelperDll64() );
         }
 
+        TEST_METHOD( SwitchesToWorkerAfterNoThreads32 )
+        {
+            SwitchesToWorkerAfterNoThreads( GetTestHelperHost32(), GetTestHelperDll32() );
+        }
+
+        TEST_METHOD( SwitchesToWorkerAfterNoThreads64 )
+        {
+            SwitchesToWorkerAfterNoThreads( GetTestHelperHost64(), GetTestHelperDll64() );
+        }
+
         // A hijacked thread stranded in the codecave must never have the memory it still references
         // freed under it. The injected DllMain spins on a gate and never returns, so ExecInAnyThread's
         // wait times out: the attach fails, and the failing-map teardown (Cleanup -> RemoteExec::reset)
@@ -502,6 +512,108 @@ namespace Testing
             auto inverseDetached = proc.memory().Read<DWORD>( reason->ptr() );
             AssertEx::NtSuccess( inverseDetached.status );
             AssertEx::AreEqual<DWORD>( DLL_PROCESS_DETACH, inverseDetached.result(), L"NoThreads image never detached on native x64" );
+        }
+
+        // A default MapImage that follows an earlier NoThreads map must create a worker thread and
+        // switch RPC execution to it, clearing the thread hijacked for the NoThreads image. Without
+        // the switch ExecInWorkerThread keeps dispatching through the stale hijack thread and never
+        // uses the worker, which on a native x64 target timed the default map out and returned
+        // STATUS_PROCESS_IS_TERMINATING. The earlier NoThreads image then detaches through the worker
+        // at unmap. The helper's main thread stays suspended, so the NoThreads map hijacks a busy
+        // user-mode loop thread; the default remap of the same image (ForceRemap) drives the worker
+        // path end to end. Runs on both x86 (WOW64 trampoline) and native x64 hijack paths.
+        void SwitchesToWorkerAfterNoThreads( const std::wstring& hostPath, const std::wstring& dllPath )
+        {
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( hostPath, true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+
+            // The copied image reports its last DllMain reason to a block that survives unmap.
+            auto reason = proc.memory().Allocate( sizeof( DWORD ), PAGE_READWRITE );
+            AssertEx::NtSuccess( reason.status );
+            AssertEx::NtSuccess( reason->Write<DWORD>( 0, 0 ) );
+
+            auto [buf, size] = GetFileData( dllPath );
+            AssertEx::IsNotZero( size );
+            pe::PEImage fixture;
+            AssertEx::NtSuccess( fixture.Load( buf.get(), size, true ) );
+            const auto entryPoint = fixture.ResolveRVAToVA( static_cast<uintptr_t>(fixture.entryPoint( 0 )) );
+            AssertEx::IsNotZero( entryPoint );
+
+            // Entry stub records the DllMain reason and returns TRUE, so attach and detach stay
+            // trivial and controllable on both the hijack and the worker path.
+            using namespace asmjit::x86;
+            auto helper = AsmFactory::GetAssembler( fixture.mType() );
+            auto& code = *helper->assembler();
+            code.mov( (*helper)->zax(), reason->ptr() );
+            if (fixture.mType() == mt_mod32)
+                code.mov( edx, dword_ptr( esp, 8 ) );
+            code.mov( dword_ptr( (*helper)->zax() ), edx );
+            code.mov( eax, TRUE );
+            if (fixture.mType() == mt_mod32)
+                code.ret( 3 * sizeof( DWORD ) );
+            else
+                code.ret();
+            auto entryCode = IAsmHelper::Finalize( code, 0 );
+            AssertEx::NtSuccess( entryCode.status );
+            AssertEx::IsTrue( entryPoint + entryCode->size() <= reinterpret_cast<uintptr_t>(buf.get() + size) );
+            memcpy( reinterpret_cast<void*>(entryPoint), entryCode->data(), entryCode->size() );
+            fixture.Release();
+
+            // Main thread stays suspended, so give the NoThreads hijack a busy user-mode loop thread.
+            auto loopCode = proc.memory().Allocate( 0x1000, PAGE_EXECUTE_READWRITE );
+            AssertEx::NtSuccess( loopCode.status );
+            const uint8_t jmpSelf[] = { 0xEB, 0xFE };
+            AssertEx::NtSuccess( loopCode->Write( 0, sizeof( jmpSelf ), jmpSelf ) );
+            auto loopThread = proc.threads().CreateNew( loopCode->ptr(), 0 );
+            AssertEx::NtSuccess( loopThread.status );
+            for (int i = 0; i < 100 && loopThread.result()->execTime() < 100000; ++i)
+                Sleep( 5 );
+
+            // NoThreads map hijacks the loop thread and creates no worker.
+            auto noThreads = proc.mmap().MapImage( size, buf.get(), false, NoThreads | NoTLS | NoExceptions );
+            AssertEx::NtSuccess( noThreads.status );
+            AssertEx::IsNotNull( noThreads.result().get() );
+            AssertEx::IsNull( proc.remote().getWorker().get(), L"NoThreads map created an RPC worker" );
+            AssertEx::IsTrue( proc.remote().getExecThread()->id() == loopThread.result()->id(),
+                L"NoThreads map did not hijack the loop thread" );
+            const auto noThreadsBase = noThreads.result()->baseAddress;
+            auto attached = proc.memory().Read<DWORD>( reason->ptr() );
+            AssertEx::NtSuccess( attached.status );
+            AssertEx::AreEqual<DWORD>( DLL_PROCESS_ATTACH, attached.result(), L"NoThreads image never attached" );
+
+            // Default remap of the same image must create a worker and switch RPC to it, clearing the
+            // hijack. A regression keeps getExecThread on the hijacked loop thread; before the x64
+            // trampoline fix that routing also timed the map out and returned STATUS_PROCESS_IS_TERMINATING.
+            AssertEx::NtSuccess( reason->Write<DWORD>( 0, 0 ) );
+            auto onWorker = proc.mmap().MapImage( size, buf.get(), false, ForceRemap | NoTLS | NoExceptions );
+            AssertEx::NtSuccess( onWorker.status );
+            AssertEx::IsNotNull( onWorker.result().get() );
+            const auto worker = proc.remote().getWorker();
+            AssertEx::IsNotNull( worker.get(), L"Default map after NoThreads created no worker" );
+            AssertEx::IsTrue( proc.remote().getExecThread() == worker,
+                L"Default map after NoThreads kept routing through the hijack thread" );
+            AssertEx::IsTrue( proc.remote().getExecThread()->id() != loopThread.result()->id(),
+                L"Execution thread is still the hijacked loop thread" );
+            const auto workerBase = onWorker.result()->baseAddress;
+            attached = proc.memory().Read<DWORD>( reason->ptr() );
+            AssertEx::NtSuccess( attached.status );
+            AssertEx::AreEqual<DWORD>( DLL_PROCESS_ATTACH, attached.result(), L"Default remap never attached through the worker" );
+
+            // Both images detach cleanly and their memory is released.
+            AssertEx::NtSuccess( proc.mmap().UnmapAllModules() );
+            AssertEx::IsNull( proc.remote().getExecThread().get(), L"UnmapAllModules left an execution thread selected" );
+
+            auto detached = proc.memory().Read<DWORD>( reason->ptr() );
+            AssertEx::NtSuccess( detached.status );
+            AssertEx::AreEqual<DWORD>( DLL_PROCESS_DETACH, detached.result(), L"Images never detached after the switch" );
+
+            MEMORY_BASIC_INFORMATION64 region = { };
+            AssertEx::NtSuccess( proc.memory().Query( noThreadsBase, &region ) );
+            AssertEx::AreEqual<DWORD>( MEM_FREE, static_cast<DWORD>(region.State), L"NoThreads image memory after unmap" );
+            region = { };
+            AssertEx::NtSuccess( proc.memory().Query( workerBase, &region ) );
+            AssertEx::AreEqual<DWORD>( MEM_FREE, static_cast<DWORD>(region.State), L"Worker image memory after unmap" );
         }
 
         void MapFromFile( const std::wstring& hostPath, const std::wstring& dllPath )

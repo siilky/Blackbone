@@ -455,6 +455,13 @@ NTSTATUS RemoteExec::CreateRPCEnvironment( WorkerThreadMode mode /*= Worker_None
         auto thd = CreateWorkerThread();
         if (!thd)
             return thd.status;
+
+        // A worker environment supersedes any thread hijacked for an earlier NoThreads map.
+        // Otherwise ExecInWorkerThread and getExecThread keep dispatching through that stale hijack
+        // thread and never use the worker just created. Cleared only after the worker exists, so a
+        // creation failure leaves the still-usable hijack environment untouched; a failing map undoes
+        // the switch through RestoreExecThread, which restores the prior hijack thread.
+        _hijackThread.reset();
     }
     // Get thread to hijack
     else if (mode == Worker_UseExisting)
