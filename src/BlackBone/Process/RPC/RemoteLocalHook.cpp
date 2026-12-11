@@ -22,7 +22,15 @@ RemoteLocalHook::RemoteLocalHook( class Process& process )
 
 RemoteLocalHook::~RemoteLocalHook()
 {
-    Restore();
+	// Free() and Release() both leave _hookData invalid; after either, destruction is a no-op and
+	// never touches the (possibly disowned) target process.
+	if (!_hookData.valid())
+		return;
+
+	// If teardown fails while the detour is still installed, disown the block instead of letting
+	// MemBlock free it: freeing a trampoline the live prologue still jumps into is a use-after-free.
+	if (!NT_SUCCESS( Restore() ))
+		Release();
 }
 
 NTSTATUS RemoteLocalHook::AllocateMem( ptr_t address, size_t hookCodeSize )
@@ -59,6 +67,10 @@ size_t RemoteLocalHook::GetDisplacedOriginalCode( uint8_t* code )
 
 NTSTATUS RemoteLocalHook::PrepareHook( ptr_t address, size_t maxHookSize )
 {
+	// Invalidate any prior preparation first: every failure path below frees _hookData, and a
+	// stale _prepared would let SetHook() skip re-preparation and publish a jump into freed memory.
+	_prepared = false;
+
 	_ctx.address = address;
     NTSTATUS status = AllocateMem( address, maxHookSize );
     if (!NT_SUCCESS( status ))
@@ -136,110 +148,179 @@ NTSTATUS RemoteLocalHook::SetHook( ptr_t address, asmjit::x86::Assembler& hook )
 		mem.Write(addr, nop);
 	}
 
+	// Flush the freshly written trampoline (hook stub, relocated prologue, jump back) so no
+	// thread executes stale cached bytes once it reaches it through the prologue jump.
+	FlushInstructionCache(
+		_process.core().handle(),
+		reinterpret_cast<LPCVOID>( _hookData.ptr() ),
+		static_cast<SIZE_T>( _ctx.thunkAddr + _ctx.origCodeSize + jmpBackCodeSize - _hookData.ptr() ) );
+
 	DWORD flOld = 0;
 	mem.Protect( address, _ctx.hookJumpCodeSize, PAGE_EXECUTE_READWRITE, &flOld );
 	status = mem.Write( address, _ctx.hookJumpCodeSize, _ctx.hookJumpCode );
 	mem.Protect( address, _ctx.hookJumpCodeSize, flOld );
 
 	if (NT_SUCCESS( status ))
+	{
+		FlushInstructionCache( _process.core().handle(), reinterpret_cast<LPCVOID>( address ), _ctx.hookJumpCodeSize );
 		_hooked = true;
+	}
 
 	return status;
 }
 
 NTSTATUS RemoteLocalHook::Restore()
 {
-    NTSTATUS status = STATUS_SUCCESS;
+	NTSTATUS status = Disable();
+	if (!NT_SUCCESS( status ))
+		return status;
 
-	if (_hooked) {
-		DWORD flOld = 0;
-		_process.memory().Protect( _ctx.address, _ctx.hookJumpCodeSize, PAGE_EXECUTE_READWRITE, &flOld );
-		status = _process.memory().Write( _ctx.address, _ctx.origCodeSize, _ctx.origCode );
-		_process.memory().Protect( _ctx.address, _ctx.hookJumpCodeSize, flOld );
+	return Free();
+}
 
-		if (!NT_SUCCESS( status )) {
-			return status;
-		}
-	}
-	if (_hookData.valid()) {
-		_hookData.Free();
+NTSTATUS RemoteLocalHook::Disable()
+{
+	if (!_hooked)
+		return STATUS_SUCCESS;
+
+	// Restore only the bytes the hook jump overwrote. origCode holds the full displaced
+	// prologue, but only its first hookJumpCodeSize bytes were patched into the target;
+	// writing origCodeSize bytes here could spill into the next, possibly read-only, page.
+	DWORD flOld = 0;
+	_process.memory().Protect( _ctx.address, _ctx.hookJumpCodeSize, PAGE_EXECUTE_READWRITE, &flOld );
+	NTSTATUS status = _process.memory().Write( _ctx.address, _ctx.hookJumpCodeSize, _ctx.origCode );
+	_process.memory().Protect( _ctx.address, _ctx.hookJumpCodeSize, flOld );
+
+	if (!NT_SUCCESS( status ))
+		return status;
+
+	FlushInstructionCache( _process.core().handle(), reinterpret_cast<LPCVOID>( _ctx.address ), _ctx.hookJumpCodeSize );
+
+	_hooked = false;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS RemoteLocalHook::Free()
+{
+	// The trampoline is still live code (target prologue jumps into it) while hooked.
+	if (_hooked)
+		return STATUS_INVALID_DEVICE_STATE;
+
+	NTSTATUS status = STATUS_SUCCESS;
+	if (_hookData.valid())
+	{
+		status = _hookData.Free();
 		_hookData = MemBlock();
 	}
 
 	_prepared = false;
-	_hooked = false;
+	_ctx = HookCtx{};
+	return status;
+}
 
-    return status;
+void RemoteLocalHook::Release()
+{
+	// Disown the remote block: drop ownership so the shared impl's destructor won't free it,
+	// then detach our reference. Target memory and remote pages are left exactly as they are,
+	// whether the detour is still installed or already Disable()d.
+	_hookData.Release();
+	_hookData = MemBlock();
+
+	_hooked = false;
+	_prepared = false;
 }
 
 NTSTATUS RemoteLocalHook::CopyOldCode( bool x64 )
 {
-	NTSTATUS status = STATUS_SUCCESS;
+	NTSTATUS status = _process.memory().Read( _ctx.address, sizeof( _ctx.origCode ), _ctx.origCode );
+	if (!NT_SUCCESS( status ))
+		return status;
 
-	_process.memory().Read( _ctx.address, sizeof( _ctx.origCode ), _ctx.origCode );
-	memcpy(_ctx.patchedOrigCode, _ctx.origCode, sizeof(_ctx.patchedOrigCode));
+	memcpy( _ctx.patchedOrigCode, _ctx.origCode, sizeof( _ctx.patchedOrigCode ) );
 
-    // Store original bytes
+	// Store original bytes
 	uint8_t* src = _ctx.origCode;
 	ptr_t newAddr = _ctx.thunkAddr;
-    uint32_t thunkSize = 0;
-    ldasm_data ld = { 0 };
+	uint32_t thunkSize = 0;
+	ldasm_data ld = { 0 };
 
-    const int64_t diffMinVals[] = {0ll, -128ll, -32768ll, -8388608ll, -2147483648ll, -549755813888ll, -140737488355328ll, -36028797018963968ll, -9223372036854775807ll};
-    const int64_t diffMaxVals[] = {0ll, 127ll, 32767ll, 8388607ll, 2147483647ll, 549755813887ll, 140737488355327ll, 36028797018963967ll, 9223372036854775807ll};
+	const int64_t diffMinVals[] = {0ll, -128ll, -32768ll, -8388608ll, -2147483648ll, -549755813888ll, -140737488355328ll, -36028797018963968ll, -9223372036854775807ll};
+	const int64_t diffMaxVals[] = {0ll, 127ll, 32767ll, 8388607ll, 2147483647ll, 549755813887ll, 140737488355327ll, 36028797018963967ll, 9223372036854775807ll};
 
-    do
-    {
-        uint32_t len = ldasm( src, &ld, x64 );
+	do
+	{
+		uint32_t len = ldasm( src, &ld, x64 );
 
-        // Determine code end
-        if (ld.flags & F_INVALID
-            || (len == 1 && (src[ld.opcd_offset] == 0xCC || src[ld.opcd_offset] == 0xC3))
-            || (len == 3 && src[ld.opcd_offset] == 0xC2)
-            || len + thunkSize > 128)
-        {
-            break;
-        }
+		// Determine code end
+		if (ld.flags & F_INVALID
+			|| (len == 1 && (src[ld.opcd_offset] == 0xCC || src[ld.opcd_offset] == 0xC3))
+			|| (len == 3 && src[ld.opcd_offset] == 0xC2)
+			|| len + thunkSize > 128)
+		{
+			break;
+		}
 
-        // if instruction has relative offset, calculate new offset 
-        if (ld.flags & F_RELATIVE)
-        {
-        	int32_t diff = 0;
-            const uintptr_t ofst = (ld.disp_offset != 0 ? ld.disp_offset : ld.imm_offset);
-            const uintptr_t sz = ld.disp_size != 0 ? ld.disp_size : ld.imm_size;
+		// if instruction has relative offset, calculate new offset
+		if (ld.flags & F_RELATIVE)
+		{
+			const uintptr_t ofst = (ld.disp_offset != 0 ? ld.disp_offset : ld.imm_offset);
+			const uintptr_t sz = ld.disp_size != 0 ? ld.disp_size : ld.imm_size;
 
-            memcpy( &diff, src + ofst, sz );
+			// Sign-extend the signed relative immediate/displacement. Zero-extending a negative
+			// 1- or 2-byte value would turn a backward reference into a huge forward one.
+			int64_t diff = 0;
+			switch (sz)
+			{
+			case 1: { int8_t  v; memcpy( &v, src + ofst, sizeof( v ) ); diff = v; break; }
+			case 2: { int16_t v; memcpy( &v, src + ofst, sizeof( v ) ); diff = v; break; }
+			case 4: { int32_t v; memcpy( &v, src + ofst, sizeof( v ) ); diff = v; break; }
+			default: memcpy( &diff, src + ofst, sz ); break;
+			}
 
-            // An attempted (partial) solution to https://github.com/DarthTon/Blackbone/issues/418
-            // TODO: Do NOT adjust the offset if it points to WITHIN the code that's being moved!
+			// An attempted (partial) solution to https://github.com/DarthTon/Blackbone/issues/418
+			// TODO: Do NOT adjust the offset if it points to WITHIN the code that's being moved!
 
-            int64_t newDiff = ((int64_t) diff) + (((ptr_t) (_ctx.address+thunkSize))-newAddr);
+			if (!x64 && sz == 4)
+			{
+				// A WoW64 rel32 wraps around the 4 GiB address space. Relocate the target in
+				// 32-bit modular arithmetic instead of rejecting a 64-bit distance beyond
+				// +/-2 GiB, so chaining over an existing 0xE9 across the 0x80000000 boundary in
+				// a LARGEADDRESSAWARE process still encodes.
+				const uint32_t target32 = static_cast<uint32_t>(_ctx.address + thunkSize) + len
+					+ static_cast<uint32_t>(static_cast<int32_t>(diff));
+				const int32_t newDiff = static_cast<int32_t>(target32 - (static_cast<uint32_t>(newAddr) + len));
+				memcpy( _ctx.patchedOrigCode + thunkSize + ofst, &newDiff, sz );
+			}
+			else
+			{
+				const int64_t newDiff = diff + (static_cast<int64_t>(_ctx.address + thunkSize) - static_cast<int64_t>(newAddr));
+				if (newDiff < diffMinVals[sz] || newDiff > diffMaxVals[sz])
+				{
+					status = STATUS_NOT_IMPLEMENTED;
+					break;
+				}
+				memcpy( _ctx.patchedOrigCode + thunkSize + ofst, &newDiff, sz );
+			}
+		}
 
-            if (newDiff < diffMinVals[sz]  ||  newDiff > diffMaxVals[sz]) {
-            	status = STATUS_NOT_IMPLEMENTED;
-            	break;
-            }
+		src += len;
+		newAddr += len;
+		thunkSize += len;
+	} while (thunkSize < _ctx.hookJumpCodeSize);
 
-            memcpy(_ctx.patchedOrigCode + thunkSize + ofst, &newDiff, sz);
-        }
+	assert(thunkSize <= MaxOriginalCodeLen);
 
-        src += len;
-        newAddr += len;
-        thunkSize += len;
-    } while (thunkSize < _ctx.hookJumpCodeSize);
+	if (!NT_SUCCESS( status ))
+		return status;
 
-    assert(thunkSize <= MaxOriginalCodeLen);
+	// The hook jump needs at least hookJumpCodeSize bytes of decodable, relocatable prologue.
+	// Bailing short (a function ending in ret/int3, an undecodable byte, or the 128-byte limit)
+	// must fail rather than leave origCodeSize == 0 for SetHook to patch past the function end.
+	if (thunkSize < _ctx.hookJumpCodeSize)
+		return STATUS_NOT_SUPPORTED;
 
-    if (thunkSize < _ctx.hookJumpCodeSize)
-    {
-    	// TODO: Anything else we can do now?
-    }
-    else
-    {
-		_ctx.origCodeSize = static_cast<uint8_t>(thunkSize);
-    }
-
-    return status;
+	_ctx.origCodeSize = static_cast<uint8_t>(thunkSize);
+	return STATUS_SUCCESS;
 }
 
 uint8_t RemoteLocalHook::GenerateJump( uint8_t* code, ptr_t toAddr, ptr_t fromAddr, bool x64 ) const
@@ -308,7 +389,17 @@ uint8_t RemoteLocalHook::GenerateJump( uint8_t* code, ptr_t toAddr, ptr_t fromAd
 	{
 		// jmp rel toAddr
 		*code = 0xE9;
-		*((int32_t*) (code+1)) = (int32_t) (relJmp - 5);
+		if (x64)
+		{
+			*((int32_t*) (code+1)) = (int32_t) (relJmp - 5);
+		}
+		else
+		{
+			// A WoW64 (32-bit target) rel32 wraps around the 4 GiB address space; compute it in
+			// 32-bit modular arithmetic so a jump across the 0x80000000 boundary in a
+			// LARGEADDRESSAWARE process encodes correctly.
+			*((int32_t*) (code+1)) = (int32_t) (static_cast<uint32_t>(toAddr) - static_cast<uint32_t>(fromAddr) - 5u);
+		}
 
 		size = 5;
 	}

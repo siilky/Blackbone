@@ -61,13 +61,48 @@ public:
     /// Consumes <paramref name="hook"/>'s attached CodeHolder on both success and failure; do not reuse or retry.
     /// </summary>
     NTSTATUS SetHook( ptr_t address, asmjit::x86::Assembler& hook );
+    /// <summary>
+    /// Restore the original prologue and free the trampoline block (Disable() then Free()).
+    /// </summary>
     NTSTATUS Restore();
+
+    /// <summary>
+    /// Restore the original prologue while keeping the trampoline block allocated and executable.
+    /// A no-op returning STATUS_SUCCESS when the hook is not installed.
+    /// </summary>
+    NTSTATUS Disable();
+
+    /// <summary>
+    /// Free the trampoline block. Fails without freeing while the hook is still installed.
+    /// </summary>
+    NTSTATUS Free();
+
+    /// <summary>
+    /// Disown the trampoline block: the remote pages stay mapped and untouched on destruction,
+    /// whether the detour is still installed or already Disable()d.
+    /// </summary>
+    void Release();
 
     NTSTATUS PrepareHook( ptr_t address, size_t maxHookSize );
 
     size_t GetDisplacedOriginalCode( uint8_t* code = nullptr );
 
     bool isHooked() const { return _hooked; }
+
+    /// <summary>
+    /// Relocated original-prologue thunk address; 0 before PrepareHook()/SetHook() succeeds.
+    /// </summary>
+    ptr_t thunkAddress() const { return _prepared ? _ctx.thunkAddr : 0; }
+
+    /// <summary>
+    /// Base address of the trampoline block (hook stub and relocated thunk); 0 when not allocated.
+    /// </summary>
+    ptr_t blockAddress() const { return _hookData.valid() ? _hookData.ptr() : 0; }
+
+    /// <summary>
+    /// Byte size of the trampoline block; 0 when not allocated.
+    /// </summary>
+    size_t blockSize() const { return _hookData.valid() ? _hookData.size() : 0; }
 
 private:
     RemoteLocalHook( const RemoteLocalHook& ) = delete;
