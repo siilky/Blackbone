@@ -81,6 +81,26 @@ namespace Testing
             EarlierImageSurvivesFailedMap( GetTestHelperHost64(), GetTestHelperDll64() );
         }
 
+        TEST_METHOD( RollsBackImageOnFailedAttach32 )
+        {
+            RollsBackImageOnFailedAttach( GetTestHelperHost32(), GetTestHelperDll32() );
+        }
+
+        TEST_METHOD( RollsBackImageOnFailedAttach64 )
+        {
+            RollsBackImageOnFailedAttach( GetTestHelperHost64(), GetTestHelperDll64() );
+        }
+
+        TEST_METHOD( UnmapReportsWorkerDetachTimeout32 )
+        {
+            UnmapReportsWorkerDetachTimeout( GetTestHelperHost32(), GetTestHelperDll32() );
+        }
+
+        TEST_METHOD( UnmapReportsWorkerDetachTimeout64 )
+        {
+            UnmapReportsWorkerDetachTimeout( GetTestHelperHost64(), GetTestHelperDll64() );
+        }
+
         TEST_METHOD( SwitchesToWorkerAfterNoThreads32 )
         {
             SwitchesToWorkerAfterNoThreads( GetTestHelperHost32(), GetTestHelperDll32() );
@@ -512,6 +532,129 @@ namespace Testing
             auto inverseDetached = proc.memory().Read<DWORD>( reason->ptr() );
             AssertEx::NtSuccess( inverseDetached.status );
             AssertEx::AreEqual<DWORD>( DLL_PROCESS_DETACH, inverseDetached.result(), L"NoThreads image never detached on native x64" );
+        }
+
+        // Overwrite the fixture's entry point with a DllMain that returns TRUE, except on dwParkReason
+        // where it parks the calling thread in a non-alertable NtDelayExecution inside ntdll - not a
+        // spin in the image. A teardown can then free the image under the parked worker and
+        // TerminateThread it without the worker faulting in freed code, so a worker timeout surfaces
+        // without crashing the target. The delay interval lives in intervalPtr in the target.
+        void InjectParkingEntry( const std::unique_ptr<uint8_t[]>& buf, uint32_t size, pe::PEImage& fixture,
+                                 Process& proc, DWORD dwParkReason, ptr_t intervalPtr )
+        {
+            const auto entryPoint = fixture.ResolveRVAToVA( static_cast<uintptr_t>(fixture.entryPoint( 0 )) );
+            AssertEx::IsNotZero( entryPoint );
+
+            auto ntDelay = proc.modules().GetNtdllExport( "NtDelayExecution", fixture.mType() );
+            AssertEx::NtSuccess( ntDelay.status );
+
+            using namespace asmjit::x86;
+            auto helper = AsmFactory::GetAssembler( fixture.mType() );
+            auto& code = *helper->assembler();
+            auto skip = code.new_label();
+
+            if (fixture.mType() == mt_mod32)
+            {
+                code.mov( eax, dword_ptr( esp, 8 ) );                        // dwReason
+                code.cmp( eax, dwParkReason );
+                code.jne( skip );
+                code.push( static_cast<uint32_t>(intervalPtr) );             // PLARGE_INTEGER Interval
+                code.push( 0 );                                              // BOOLEAN Alertable = FALSE
+                code.mov( eax, static_cast<uint32_t>(ntDelay->procAddress) );
+                code.call( eax );                                            // NtDelayExecution, never returns
+                code.bind( skip );
+                code.mov( eax, TRUE );
+                code.ret( 3 * sizeof( DWORD ) );
+            }
+            else
+            {
+                code.cmp( edx, dwParkReason );                               // rdx = dwReason
+                code.jne( skip );
+                code.mov( rcx, 0 );                                          // BOOLEAN Alertable = FALSE
+                code.mov( rdx, intervalPtr );                                // PLARGE_INTEGER Interval
+                code.sub( rsp, 0x28 );                                       // shadow space + 16-byte alignment
+                code.mov( rax, ntDelay->procAddress );
+                code.call( rax );                                            // NtDelayExecution, never returns
+                code.add( rsp, 0x28 );
+                code.bind( skip );
+                code.mov( eax, TRUE );
+                code.ret();
+            }
+
+            auto entryCode = IAsmHelper::Finalize( code, 0 );
+            AssertEx::NtSuccess( entryCode.status );
+            AssertEx::IsTrue( entryPoint + entryCode->size() <= reinterpret_cast<uintptr_t>(buf.get() + size) );
+            memcpy( reinterpret_cast<void*>(entryPoint), entryCode->data(), entryCode->size() );
+        }
+
+        // A map whose DLL_PROCESS_ATTACH never returns must fail with the worker timeout and roll the
+        // appended image back out of ProcessModules, not leave it registered. Worker path (no
+        // NoThreads); NoExceptions|NoTLS|NoSxS so the rollback itself issues no RPC and the only wait
+        // is the single 30 s attach timeout.
+        //
+        // This covers an appended image that had NOT yet attached. The sibling case - an appended image
+        // that already attached must receive DLL_PROCESS_DETACH on rollback (UnmapImage runs it when
+        // initialized) - is unverified: it needs two images in one MapImage call where the first
+        // attaches before a later one fails, i.e. a manually-mapped dependency. The single TestDll
+        // cannot force one (FindOrMapDependency reuses already-loaded system DLLs, and a DllMain
+        // returning FALSE does not fail the map), so closing it would need an importer plus a
+        // not-preloaded dependency fixture DLL.
+        void RollsBackImageOnFailedAttach( const std::wstring& hostPath, const std::wstring& dllPath )
+        {
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( hostPath, true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+
+            auto interval = proc.memory().Allocate( sizeof( LARGE_INTEGER ), PAGE_READWRITE );
+            AssertEx::NtSuccess( interval.status );
+            AssertEx::NtSuccess( interval->Write<int64_t>( 0, -10LL * 1000 * 1000 * 1000 ) );
+
+            auto [buf, size] = GetFileData( dllPath );
+            AssertEx::IsNotZero( size );
+            pe::PEImage fixture;
+            AssertEx::NtSuccess( fixture.Load( buf.get(), size, true ) );
+            InjectParkingEntry( buf, size, fixture, proc, DLL_PROCESS_ATTACH, interval->ptr() );
+            fixture.Release();
+
+            const size_t manualBefore = proc.modules().GetManualModules().size();
+
+            auto mapped = proc.mmap().MapImage( size, buf.get(), false, NoExceptions | NoTLS | NoSxS );
+            AssertEx::IsFalse( NT_SUCCESS( mapped.status ), L"Parked attach must time out, not succeed" );
+            AssertEx::IsTrue( proc.valid(), L"Target died during failed-map rollback" );
+
+            // The appended image is torn down (memory freed and registrations undone inside UnmapImage)
+            // and gone from the ProcessModules manual list. Without the rollback the entry leaks here.
+            AssertEx::AreEqual( manualBefore, proc.modules().GetManualModules().size(),
+                                L"Failed map left its image registered in ProcessModules" );
+        }
+
+        // A DLL_PROCESS_DETACH that never returns must make UnmapAllModules report a failure, not mask
+        // the worker timeout (STATUS_TIMEOUT is itself NT_SUCCESS). Same parking trick keeps the freed
+        // image unexecuted and the worker killable inside ntdll.
+        void UnmapReportsWorkerDetachTimeout( const std::wstring& hostPath, const std::wstring& dllPath )
+        {
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( hostPath, true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+
+            auto interval = proc.memory().Allocate( sizeof( LARGE_INTEGER ), PAGE_READWRITE );
+            AssertEx::NtSuccess( interval.status );
+            AssertEx::NtSuccess( interval->Write<int64_t>( 0, -10LL * 1000 * 1000 * 1000 ) );
+
+            auto [buf, size] = GetFileData( dllPath );
+            AssertEx::IsNotZero( size );
+            pe::PEImage fixture;
+            AssertEx::NtSuccess( fixture.Load( buf.get(), size, true ) );
+            InjectParkingEntry( buf, size, fixture, proc, DLL_PROCESS_DETACH, interval->ptr() );
+            fixture.Release();
+
+            auto mapped = proc.mmap().MapImage( size, buf.get(), false, NoExceptions | NoTLS | NoSxS );
+            AssertEx::NtSuccess( mapped.status );
+            AssertEx::IsNotNull( mapped.result().get() );
+
+            NTSTATUS unmapStatus = proc.mmap().UnmapAllModules();
+            AssertEx::IsFalse( NT_SUCCESS( unmapStatus ), L"UnmapAllModules masked the worker detach timeout as success" );
+            AssertEx::IsTrue( proc.valid(), L"Target died during detach-timeout teardown" );
         }
 
         // A default MapImage that follows an earlier NoThreads map must create a worker thread and

@@ -100,16 +100,39 @@ call_result_t<ModuleDataPtr> MMap::MapImageInternal(
     const auto earlierExec = remote.getExecThread();
     auto failMap = [&]( NTSTATUS status ) -> call_result_t<ModuleDataPtr>
     {
+        // Roll back only the images this call appended, newest first. The append order lists a
+        // manually mapped dependency before its importer, so reverse order detaches an importer
+        // before the dependency it used. UnmapImage runs the RPC teardown through the still-live
+        // environment this call set up, so it must precede RestoreExecThread, which stops that worker.
+        //
+        // A hijacked thread stranded in the codecave (an ExecInAnyThread timeout) still dereferences
+        // the image memory, the RPC buffers and _pAContext when it finally resumes. Tearing these
+        // images down - freeing their memory, or running detach/exception-removal RPC through the
+        // dead environment - would pull memory out from under it and hang on further timeouts. Leak
+        // them instead: they are own=false, so dropping them from _images frees nothing, and Cleanup
+        // disowns _pAContext for the same reason.
+        if (!remote.hijackThreadStranded())
+        {
+            for (size_t i = _images.size(); i > earlierImageCount; )
+            {
+                --i;
+                UnmapImage( _images[i] );
+            }
+        }
+
+        _images.resize( earlierImageCount );
+
         if (earlierImageCount == 0)
         {
+            // This call owned the whole environment: drop the shared VEH and module table too, then
+            // tear down the RPC environment and local tracking.
             _expMgr.RemoveVEH( _process );
             Cleanup();
         }
         else
         {
-            // Earlier images still need their RPC environment for detach; undo any execution-thread
-            // switch or worker creation performed by this failed call.
-            _images.resize( earlierImageCount );
+            // Earlier images stay mapped and keep the shared VEH for their own later detach; only
+            // undo any execution-thread switch or worker creation this failed call performed.
             remote.RestoreExecThread( earlierWorker, earlierExec );
         }
         return status;
@@ -538,56 +561,76 @@ call_result_t<ModuleDataPtr> MMap::FindOrMapModule(
 }
 
 /// <summary>
+/// Tear a single image down and free its memory. See the header for the detach/registration contract.
+/// </summary>
+/// <returns>First teardown failure in execution order, STATUS_SUCCESS otherwise</returns>
+NTSTATUS MMap::UnmapImage( ImageContextPtr pImage )
+{
+    BLACKBONE_TRACE( L"ManualMap: Unmapping image '%ls'", pImage->ldrEntry.name.c_str() );
+
+    // Undo every registration FindOrMapModule made for one image and free its memory. Best-effort:
+    // a failed step still lets the rest run, and the first failure in execution order is returned.
+    // The shared VEH is image-independent and is removed once by the caller, not here.
+    NTSTATUS result = STATUS_SUCCESS;
+
+    // Detach only an image that ran its attach. On a full unmap every image is initialized; on a
+    // failed-map rollback the image that failed mid-init, and any mapped after it, never attached,
+    // so detaching them would run DLL_PROCESS_DETACH without a matching DLL_PROCESS_ATTACH.
+    if (pImage->initialized)
+    {
+        NTSTATUS detachStatus = RunModuleInitializers( pImage, DLL_PROCESS_DETACH ).status;
+        if (!NT_SUCCESS( detachStatus ) && NT_SUCCESS( result ))
+            result = detachStatus;
+    }
+
+    // Drop this image's per-image exception function table (and the x64 module-table slot). A failed
+    // removal is reported so the caller learns the image is freed with stale exception state behind it.
+    if (!(pImage->flags & NoExceptions))
+    {
+        NTSTATUS excStatus = DisableExceptions( pImage );
+        if (!NT_SUCCESS( excStatus ) && NT_SUCCESS( result ))
+            result = excStatus;
+    }
+
+    // Release static TLS only when it was registered, so images without it never load symbols. A
+    // missing loader pointer (STATUS_INVALID_ADDRESS) is not an error.
+    if (pImage->staticTls)
+    {
+        NTSTATUS tlsStatus = _process.nativeLdr().UnloadTLS( pImage->ldrEntry );
+        if (!NT_SUCCESS( tlsStatus ) && tlsStatus != STATUS_INVALID_ADDRESS && NT_SUCCESS( result ))
+            result = tlsStatus;
+    }
+
+    // Remove from loader
+    if (pImage->ldrEntry.flags != Ldr_None)
+        _process.nativeLdr().Unlink( pImage->ldrEntry );
+
+    // Free image memory. The block is own=false after mapping, so an explicit Free is required; the
+    // ImageContext destructor would otherwise leave it in the target.
+    pImage->imgMem.Free();
+
+    // Remove reference from local modules list
+    _process.modules().RemoveManualModule( pImage->ldrEntry.name, pImage->peImage.mType() );
+
+    return result;
+}
+
+/// <summary>
 /// Unmap all manually mapped modules
 /// </summary>
 /// <returns>Status code</returns>
 NTSTATUS MMap::UnmapAllModules()
 {
-    // Cleanup runs to the end for every image; the first teardown failure in execution order —
-    // a DLL_PROCESS_DETACH that did not run, exception-table removal, static TLS release, or the
-    // final removal of the shared vectored handler — is reported. Only images whose static TLS
-    // entry was registered are released, so images without static TLS never load symbols. A
-    // missing loader pointer (STATUS_INVALID_ADDRESS) is not an error.
+    // Tear every image down to the end; the first teardown failure in execution order - a
+    // DLL_PROCESS_DETACH that did not run, exception-table removal, static TLS release, or the final
+    // removal of the shared vectored handler - is the one reported. Images are unmapped newest first.
     NTSTATUS result = STATUS_SUCCESS;
 
     for (auto img = _images.rbegin(); img != _images.rend(); ++img)
     {
-        auto pImage = *img;
-        BLACKBONE_TRACE( L"ManualMap: Unmapping image '%ls'", pImage->ldrEntry.name.c_str() );
-
-        // Call main. A detach that did not run still frees the image below (best-effort), but the
-        // failure is reported so the caller learns the module was torn down without its detach.
-        NTSTATUS detachStatus = RunModuleInitializers( pImage, DLL_PROCESS_DETACH ).status;
-        if (!NT_SUCCESS( detachStatus ) && NT_SUCCESS( result ))
-            result = detachStatus;
-
-        // Drop this image's per-image exception function table; the shared VEH outlives the loop.
-        // Teardown still frees the image below on failure (best-effort), but a failed removal of
-        // the inverted-table entry is reported so the caller learns the image was freed with stale
-        // exception state behind it.
-        if (!(pImage->flags & NoExceptions))
-        {
-            NTSTATUS excStatus = DisableExceptions( pImage );
-            if (!NT_SUCCESS( excStatus ) && NT_SUCCESS( result ))
-                result = excStatus;
-        }
-
-        if (pImage->staticTls)
-        {
-            NTSTATUS tlsStatus = _process.nativeLdr().UnloadTLS( pImage->ldrEntry );
-            if (!NT_SUCCESS( tlsStatus ) && tlsStatus != STATUS_INVALID_ADDRESS && NT_SUCCESS( result ))
-                result = tlsStatus;
-        }
-
-        // Remove from loader
-        if (pImage->ldrEntry.flags != Ldr_None)
-            _process.nativeLdr().Unlink( pImage->ldrEntry );
-
-        // Free memory
-        pImage->imgMem.Free();
-
-        // Remove reference from local modules list
-        _process.modules().RemoveManualModule( pImage->ldrEntry.name, pImage->peImage.mType() );
+        NTSTATUS imgStatus = UnmapImage( *img );
+        if (!NT_SUCCESS( imgStatus ) && NT_SUCCESS( result ))
+            result = imgStatus;
     }
 
     // Every image has detached with the shared handler still registered. Remove it once now, while

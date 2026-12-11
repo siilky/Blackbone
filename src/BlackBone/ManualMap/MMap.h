@@ -279,6 +279,14 @@ private:
     call_result_t<uint64_t> RunModuleInitializers( ImageContextPtr pImage, DWORD dwReason, CustomArgs_t* pCustomArgs_t = nullptr );
 
     /// <summary>
+    /// Tear one image down: undo the registrations FindOrMapModule made for it and free its memory.
+    /// Runs DLL_PROCESS_DETACH only for an initialized image. The shared VEH is removed by the caller.
+    /// </summary>
+    /// <param name="pImage">Image to tear down</param>
+    /// <returns>First teardown failure in execution order, STATUS_SUCCESS otherwise</returns>
+    NTSTATUS UnmapImage( ImageContextPtr pImage );
+
+    /// <summary>
     /// Copies image into target process
     /// </summary>
     /// <param name="pImage">Image data</param>

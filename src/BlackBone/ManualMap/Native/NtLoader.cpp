@@ -378,7 +378,7 @@ NTSTATUS NtLdr::RemoveInvertedFunctionTable( const ModuleData& mod )
         const ULONG afterCount = table.Count < _countof( table.Entries ) ? table.Count : static_cast<ULONG>(_countof( table.Entries ));
         for (ULONG i = 0; i < afterCount; i++)
             if (table.Entries[i].ImageBase == mod.baseAddress)
-                return execStatus == STATUS_TIMEOUT ? STATUS_TIMEOUT : STATUS_UNSUCCESSFUL;
+                return STATUS_UNSUCCESSFUL;
 
         // Free the synthetic directory only once the entry is confirmed gone from the table, so no
         // reader can observe a dangling ExceptionDirectory pointer. The entry is already gone, so a

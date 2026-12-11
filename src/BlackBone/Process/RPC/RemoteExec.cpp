@@ -9,6 +9,21 @@
 namespace blackbone
 {
 
+namespace
+{
+// Layout of the RemoteExec worker codecave (_workerCode). The worker loop reads its delay interval
+// and a cooperative stop flag from fixed slots that precede the loop body. TerminateWorker sets the
+// flag so the loop leaves through its own NtTerminateThread, avoiding an abrupt TerminateThread that
+// races the loader on native x64 and stalls the next worker's first APC for ~30 s.
+constexpr uintptr_t WorkerDelayOffset = 0;                                       // LARGE_INTEGER delay interval
+constexpr uintptr_t WorkerStopOffset  = sizeof( LARGE_INTEGER );                 // non-zero asks the loop to exit
+constexpr uintptr_t WorkerCodeOffset  = WorkerStopOffset + sizeof( uint64_t );   // worker loop entry point
+
+// Grace period for the worker to observe the stop flag and terminate itself before TerminateWorker
+// falls back to a forced TerminateThread. The loop polls every 5 ms, so this is generous.
+constexpr int WorkerExitTimeoutMs = 1000;
+}
+
 RemoteExec::RemoteExec( Process& proc )
     : _process( proc )
     , _mods( _process.modules() )
@@ -183,6 +198,13 @@ NTSTATUS RemoteExec::ExecInWorkerThread( PVOID pCode, size_t size, uint64_t& cal
     if (!NT_SUCCESS( status = CopyCode( pCode, size ) ))
         return status;
 
+    // The result slot is reused across calls through the ping-pong buffers. Zero it before the
+    // worker runs: a timed-out or otherwise non-signaling worker never writes it, so a stale value
+    // from an earlier call would otherwise survive and pass the caller's result checks (for example
+    // RemoveVEH's result == 0 guard that gates freeing a still-registered handler).
+    if (!NT_SUCCESS( status = _userData[_currentBufferIdx].Write<uint64_t>( RET_OFFSET, 0 ) ))
+        return status;
+
     if (_hWaitEvent)
         ResetEvent( _hWaitEvent );
 
@@ -192,7 +214,12 @@ NTSTATUS RemoteExec::ExecInWorkerThread( PVOID pCode, size_t size, uint64_t& cal
     // TODO: Find out why am I passing pRemoteCode as an argument???
     if (NT_SUCCESS( _process.core().native()->QueueApcT( _workerThread->handle(), pRemoteCode, pRemoteCode ) ))
     {
-        status = WaitForSingleObject( _hWaitEvent, 30 * 1000 /*wait 30s*/ );
+        // WaitForSingleObject reports a stuck worker as WAIT_TIMEOUT (0x102), which equals the
+        // NT_SUCCESS value STATUS_TIMEOUT; returning it verbatim would mask the timeout as success.
+        // Map it to a failure status the way ExecInAnyThread does.
+        const DWORD waitResult = WaitForSingleObject( _hWaitEvent, 30 * 1000 /*wait 30s*/ );
+        status = (waitResult == WAIT_OBJECT_0) ? STATUS_SUCCESS
+               : (waitResult == WAIT_TIMEOUT) ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
         callResult = _userData[_currentBufferIdx].Read<uint64_t>( RET_OFFSET, 0 );
     }
     else
@@ -518,36 +545,44 @@ call_result_t<DWORD> RemoteExec::CreateWorkerThread()
         if (!proc || !pExitThread)
             return proc.status ? proc.status : pExitThread.status;
 
-        /*
-            for(;;)
-                SleepEx(5, TRUE);
-
-            ExitThread(SetEvent(m_hWaitEvent));
-        */
+        // for (;;) { NtDelayExecution( TRUE, 5ms ); if (stopFlag) break; }
+        // NtTerminateThread( NtCurrentThread, 0 );
+        //
+        // The alertable delay is where queued APCs run. The loop leaves only once the controller sets
+        // the stop flag, so the thread terminates itself cleanly instead of being TerminateThread-d.
         (*a)->bind( l_loop );
-        a->GenCall( proc->procAddress, { TRUE, _workerCode.ptr() } );
-        (*a)->jmp( l_loop );
+        a->GenCall( proc->procAddress, { TRUE, _workerCode.ptr() + WorkerDelayOffset } );
 
+        (*a)->mov( (*a)->zax(), _workerCode.ptr() + WorkerStopOffset );
+        (*a)->cmp( asmjit::x86::dword_ptr( (*a)->zax() ), 0 );
+        (*a)->je( l_loop );
+
+        // Exit status is unobserved; zero it rather than leak the scratch address left in the accumulator.
+        (*a)->mov( (*a)->zax(), 0 );
         a->ExitThreadWithStatus( pExitThread->procAddress, _userData[0].ptr() );
 
         // Write code into process
         LARGE_INTEGER liDelay = { { 0 } };
         liDelay.QuadPart = -10 * 1000 * 5;
 
-        auto code = IAsmHelper::Finalize( *a->assembler(), _workerCode.ptr() + sizeof( LARGE_INTEGER ) );
+        auto code = IAsmHelper::Finalize( *a->assembler(), _workerCode.ptr() + WorkerCodeOffset );
         if (!code)
             return code.status;
-        if (_workerCode.size() < sizeof( LARGE_INTEGER ) || code->size() > _workerCode.size() - sizeof( LARGE_INTEGER ))
+        if (_workerCode.size() < WorkerCodeOffset || code->size() > _workerCode.size() - WorkerCodeOffset)
             return STATUS_BUFFER_TOO_SMALL;
 
-        NTSTATUS status = _workerCode.Write( 0, liDelay );
+        NTSTATUS status = _workerCode.Write( WorkerDelayOffset, liDelay );
         if (!NT_SUCCESS( status ))
             return status;
-        status = _workerCode.Write( sizeof( LARGE_INTEGER ), code->size(), code->data() );
+        // Clear the stop flag so the fresh worker loops; TerminateWorker sets it to request exit.
+        status = _workerCode.Write( WorkerStopOffset, 0ull );
+        if (!NT_SUCCESS( status ))
+            return status;
+        status = _workerCode.Write( WorkerCodeOffset, code->size(), code->data() );
         if (!NT_SUCCESS( status ))
             return status;
 
-        auto thd = _threads.CreateNew( _workerCode.ptr() + sizeof( LARGE_INTEGER ), _userData[0].ptr()/*, HideFromDebug*/ );
+        auto thd = _threads.CreateNew( _workerCode.ptr() + WorkerCodeOffset, _userData[0].ptr()/*, HideFromDebug*/ );
         if (!thd)
             return thd.status;
 
@@ -845,10 +880,18 @@ void RemoteExec::TerminateWorker()
         _hWaitEvent = NULL;
     }
 
-    // Stop thread
+    // Stop thread. An abrupt TerminateThread races the loader on native x64 and can stall the next
+    // worker's first APC for ~30 s, so ask the loop to leave through its own NtTerminateThread first:
+    // set the stop flag, then wait briefly for the thread to exit. Fall back to a forced terminate
+    // only if it does not observe the flag (for example a dead or corrupted target).
     if(_workerThread && _workerThread->valid())
     {
-        _workerThread->Terminate();
+        if (_workerCode.valid())
+            _workerCode.Write( WorkerStopOffset, 1ull );
+
+        if (!_workerThread->Join( WorkerExitTimeoutMs ))
+            _workerThread->Terminate();
+
         _workerThread->Join();
         _workerThread->Close();
         _workerThread.reset();
