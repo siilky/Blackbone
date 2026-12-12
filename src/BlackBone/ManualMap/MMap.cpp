@@ -106,11 +106,12 @@ call_result_t<ModuleDataPtr> MMap::MapImageInternal(
         // environment this call set up, so it must precede RestoreExecThread, which stops that worker.
         //
         // A hijacked thread stranded in the codecave (an ExecInAnyThread timeout) still dereferences
-        // the image memory, the RPC buffers and _pAContext when it finally resumes. Tearing these
-        // images down - freeing their memory, or running detach/exception-removal RPC through the
-        // dead environment - would pull memory out from under it and hang on further timeouts. Leak
-        // them instead: they are own=false, so dropping them from _images frees nothing, and Cleanup
-        // disowns _pAContext for the same reason.
+        // the image memory, the RPC buffers and its activation-context block when it finally resumes.
+        // Tearing these images down - freeing their memory, or running detach/exception-removal RPC
+        // through the dead environment - would pull memory out from under it and hang on further
+        // timeouts. Leak them instead: the image memory is own=false so dropping the images does not
+        // free it, the RPC buffers are disowned by RemoteExec, and the activation context of an image
+        // whose exec failed was disowned then (DisownActCtxOnFailedExec).
         if (!remote.hijackThreadStranded())
         {
             for (size_t i = _images.size(); i > earlierImageCount; )
@@ -417,7 +418,7 @@ call_result_t<ModuleDataPtr> MMap::FindOrMapModule(
 
     if (!(flags & NoSxS))
     {
-        status = CreateActx( pImage->peImage );
+        status = CreateActx( pImage );
         if (!NT_SUCCESS( status ))
         {
             pImage->peImage.Release();
@@ -893,7 +894,7 @@ call_result_t<ModuleDataPtr> MMap::FindOrMapDependency( ImageContextPtr pImage, 
     // Do remote SxS probe
     if (status == STATUS_SXS_IDENTITIES_DIFFERENT)
     {
-        status = ProbeRemoteSxS( path );
+        status = ProbeRemoteSxS( pImage, path );
     }
 
     if (!NT_SUCCESS( status ))
@@ -1277,11 +1278,11 @@ call_result_t<uint64_t> MMap::RunModuleInitializers( ImageContextPtr pImage, DWO
     a->GenPrologue();
 
     // ActivateActCtx
-    if (_pAContext.valid() && pActivateActx)
+    if (pImage->actCtx.valid() && pActivateActx)
     {
-        (*a)->mov( (*a)->zax(), _pAContext.ptr() );
+        (*a)->mov( (*a)->zax(), pImage->actCtx.ptr() );
         (*a)->mov( (*a)->zax(), asmjit::x86::dword_ptr( (*a)->zax() ) );
-        a->GenCall( pActivateActx->procAddress, { 0, (*a)->zax(), _pAContext.ptr() + sizeof( ptr_t ) } );
+        a->GenCall( pActivateActx->procAddress, { 0, (*a)->zax(), pImage->actCtx.ptr() + sizeof( ptr_t ) } );
     }
 
     // Prepare custom arguments
@@ -1322,9 +1323,9 @@ call_result_t<uint64_t> MMap::RunModuleInitializers( ImageContextPtr pImage, DWO
     }
 
     // DeactivateActCtx
-    if (_pAContext.valid() && pDeactivateActx)
+    if (pImage->actCtx.valid() && pDeactivateActx)
     {
-        (*a)->mov( (*a)->zax(), _pAContext.ptr() + sizeof( ptr_t ) );
+        (*a)->mov( (*a)->zax(), pImage->actCtx.ptr() + sizeof( ptr_t ) );
         (*a)->mov( (*a)->zax(), asmjit::x86::dword_ptr( (*a)->zax() ) );
         a->GenCall( pDeactivateActx->procAddress, { 0, (*a)->zax() } );
     }
@@ -1335,7 +1336,10 @@ call_result_t<uint64_t> MMap::RunModuleInitializers( ImageContextPtr pImage, DWO
 
     NTSTATUS status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
     if (!NT_SUCCESS( status ))
+    {
+        DisownActCtxOnFailedExec( pImage );
         return status;
+    }
 
     if (pImage->ldrEntry.entryPoint == 0)
         return call_result_t<uint64_t>( ERROR_SUCCESS, STATUS_SUCCESS );
@@ -1345,17 +1349,30 @@ call_result_t<uint64_t> MMap::RunModuleInitializers( ImageContextPtr pImage, DWO
 }
 
 
+void MMap::DisownActCtxOnFailedExec( ImageContextPtr pImage )
+{
+    // Called only after a worker exec that created or activated this image's context returned failure.
+    // A timed-out ordinary worker or a hijacked thread stranded in the codecave may still be inside
+    // that code, dereferencing the block (CreateActCtxW, or RtlActivate/DeactivateActivationContext
+    // around DllMain). Unless the environment terminates that thread, a teardown that drops this image
+    // would free the block under it - so disown it and let the teardown leak it instead, mirroring how
+    // RemoteExec disowns its own codecave buffers. Disowning a block the thread never reached (a
+    // pre-dispatch failure) is the safe side of the trade.
+    pImage->actCtx.Release();
+}
+
 /// <summary>
-/// Create activation context
-/// Target memory layout:
+/// Create the image's SxS activation context in the target process.
+/// Target memory layout of pImage->actCtx:
 /// -----------------------------
 /// | hCtx | ACTCTX | file_path |
 /// -----------------------------
 /// </summary>
-/// <param name="image">Source umage</param>
-/// <returns>true on success</returns>
-NTSTATUS MMap::CreateActx( const pe::PEImage& image  )
+/// <param name="pImage">Image whose manifest drives the context; result stored in pImage->actCtx</param>
+/// <returns>Status code</returns>
+NTSTATUS MMap::CreateActx( ImageContextPtr pImage )
 {   
+    const pe::PEImage& image = pImage->peImage;
     auto a = AsmFactory::GetAssembler( image.mType() );
 
     NTSTATUS status = STATUS_SUCCESS;
@@ -1365,7 +1382,7 @@ NTSTATUS MMap::CreateActx( const pe::PEImage& image  )
     if (!mem)
         return mem.status;
 
-    _pAContext = std::move( mem.result() );
+    pImage->actCtx = std::move( mem.result() );
     
     bool switchMode = image.mType() == mt_mod64 && _process.core().isWow64();
     auto kernel32 = _process.modules().GetModule( L"kernel32.dll" );
@@ -1396,13 +1413,13 @@ NTSTATUS MMap::CreateActx( const pe::PEImage& image  )
 
         act32.cbSize = sizeof(act32);
         act32.dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID;
-        act32.lpSource = _pAContext.ptr<uint32_t>() + sizeof( ptr_t ) + sizeof( act32 );
+        act32.lpSource = pImage->actCtx.ptr<uint32_t>() + sizeof( ptr_t ) + sizeof( act32 );
         act32.lpResourceName = image.manifestID();
 
-        (*a)->push( _pAContext.ptr<uint32_t>() + static_cast<uint32_t>(sizeof( ptr_t )) );
+        (*a)->push( pImage->actCtx.ptr<uint32_t>() + static_cast<uint32_t>(sizeof( ptr_t )) );
         (*a)->mov( asmjit::x86::eax, static_cast<uint32_t>(pCreateActx->procAddress) );
         (*a)->call( (*a)->zax() );
-        (*a)->mov( asmjit::x86::edx, _pAContext.ptr<uint32_t>() );
+        (*a)->mov( asmjit::x86::edx, pImage->actCtx.ptr<uint32_t>() );
         //a->mov( asmjit::x86::dword_ptr( asmjit::x86::edx ), asmjit::x86::eax );
         (*a)->embed_uint16( '\x01\x02' );
 
@@ -1414,8 +1431,8 @@ NTSTATUS MMap::CreateActx( const pe::PEImage& image  )
         (*a)->ret( 4 );
         
         // Write path to file
-        _pAContext.Write( sizeof( ptr_t ), act32 );
-        _pAContext.Write( 
+        pImage->actCtx.Write( sizeof( ptr_t ), act32 );
+        pImage->actCtx.Write(
             sizeof( ptr_t ) + sizeof( act32 ), 
             (image.manifestFile().length() + 1) * sizeof( wchar_t ),
             image.manifestFile().c_str()
@@ -1433,9 +1450,15 @@ NTSTATUS MMap::CreateActx( const pe::PEImage& image  )
         if (!NT_SUCCESS( status ))
             return status;
 
-        auto exitCode = _process.remote().ExecDirect( pCode->ptr<ptr_t>(), _pAContext.ptr<size_t>() + sizeof( ptr_t ) );
+        auto exitCode = _process.remote().ExecDirect( pCode->ptr<ptr_t>(), pImage->actCtx.ptr<size_t>() + sizeof( ptr_t ) );
         if (!exitCode)
+        {
+            // ExecDirect can fail after creating the stub thread (e.g. its Join wait fails on a handle
+            // without SYNCHRONIZE), leaving that thread still reading this block. Leak it rather than
+            // free it under the thread.
+            DisownActCtxOnFailedExec( pImage );
             return exitCode.status;
+        }
 
         // The exit code is the 32-bit CreateActCtxW handle; sign extension keeps its
         // INVALID_HANDLE_VALUE equal to the native one on an x64 host
@@ -1444,12 +1467,12 @@ NTSTATUS MMap::CreateActx( const pe::PEImage& image  )
     // Native way
     else
     {
-        auto fillACTX = [this, &image]( auto act )
+        auto fillACTX = [&image, &pImage]( auto act )
         {
             memset( &act, 0, sizeof( act ) );
 
             act.cbSize = sizeof( act );
-            act.lpSource = static_cast<decltype(act.lpSource)>(this->_pAContext.ptr() + sizeof( ptr_t ) + sizeof( act ));
+            act.lpSource = static_cast<decltype(act.lpSource)>(pImage->actCtx.ptr() + sizeof( ptr_t ) + sizeof( act ));
 
             // Ignore some fields for pure manifest file
             if (!image.noPhysFile())
@@ -1459,8 +1482,8 @@ NTSTATUS MMap::CreateActx( const pe::PEImage& image  )
             }
 
             // Write path to file
-            NTSTATUS status = this->_pAContext.Write( sizeof( ptr_t ), act );
-            status |= this->_pAContext.Write(
+            NTSTATUS status = pImage->actCtx.Write( sizeof( ptr_t ), act );
+            status |= pImage->actCtx.Write(
                 sizeof( ptr_t ) + sizeof( act ),
                 (image.manifestFile().length() + 1) * sizeof( wchar_t ),
                 image.manifestFile().c_str()
@@ -1475,9 +1498,9 @@ NTSTATUS MMap::CreateActx( const pe::PEImage& image  )
             status = fillACTX( _ACTCTXW64() );
 
         a->GenPrologue();
-        a->GenCall( pCreateActx->procAddress, { _pAContext.ptr() + sizeof( ptr_t ) } );
+        a->GenCall( pCreateActx->procAddress, { pImage->actCtx.ptr() + sizeof( ptr_t ) } );
 
-        (*a)->mov( (*a)->zdx(), _pAContext.ptr() );
+        (*a)->mov( (*a)->zdx(), pImage->actCtx.ptr() );
         (*a)->mov( (*a)->intptr_ptr( (*a)->zdx() ), (*a)->zax() );
 
         _process.remote().AddReturnWithEvent( *a, image.mType() );
@@ -1485,13 +1508,16 @@ NTSTATUS MMap::CreateActx( const pe::PEImage& image  )
 
         status = _process.remote().ExecInWorkerThread( *a->assembler(), result );
         if (!NT_SUCCESS( status ))
+        {
+            DisownActCtxOnFailedExec( pImage );
             return status;
+        }
     }
 
 
     if (reinterpret_cast<HANDLE>(result) == INVALID_HANDLE_VALUE)
     {
-        _pAContext.Free();
+        pImage->actCtx.Free();
 
         status = _process.remote().GetLastStatus();
         BLACKBONE_TRACE( L"ManualMap: Failed to create activation context for image '%ls'. Status: 0x%x", image.manifestFile().c_str(), status );
@@ -1504,9 +1530,10 @@ NTSTATUS MMap::CreateActx( const pe::PEImage& image  )
 /// <summary>
 /// Do SxS path probing in the target process
 /// </summary>
+/// <param name="pImage">Importing image whose activation context the probe runs under</param>
 /// <param name="path">Path to probe</param>
 /// <returns>Status code</returns>
-NTSTATUS MMap::ProbeRemoteSxS( std::wstring& path )
+NTSTATUS MMap::ProbeRemoteSxS( ImageContextPtr pImage, std::wstring& path )
 {
     NTSTATUS status = STATUS_SUCCESS;
 
@@ -1522,7 +1549,7 @@ NTSTATUS MMap::ProbeRemoteSxS( std::wstring& path )
     if (!ProbeFn)
         return ProbeFn.status;
 
-    auto actx = _pAContext.ptr();
+    auto actx = pImage->actCtx.ptr();
     auto pActivateActx = _process.modules().GetNtdllExport( "RtlActivateActivationContext" );
     auto pDeactivateActx = _process.modules().GetNtdllExport( "RtlDeactivateActivationContext" );
     auto pAsm = AsmFactory::GetAssembler( _process.barrier().targetWow64 );
@@ -1599,7 +1626,10 @@ NTSTATUS MMap::ProbeRemoteSxS( std::wstring& path )
 
     uint64_t result = 0;
     if (!NT_SUCCESS( status = _process.remote().ExecInWorkerThread( *a.assembler(), result ) ))
+    {
+        DisownActCtxOnFailedExec( pImage );
         return status;
+    }
 
     status = static_cast<NTSTATUS>(result);
     if (NT_SUCCESS( status ))
@@ -1683,14 +1713,10 @@ void MMap::Cleanup()
     // images running in the target, so their own=false shared VEH and module table stay registered
     // here; UnmapAllModules and failed initial mappings call RemoveVEH explicitly before Cleanup.
     //
-    // A hijacked thread left stranded in the RPC codecave still dereferences the activation-context
-    // block when it resumes (RunModuleInitializers wraps DllMain with RtlActivate/DeactivateActivation-
-    // Context on _pAContext), so disown that block rather than let reset() free it under the thread.
-    // The image and the custom-argument buffer it also references are already own=false, so only the
-    // activation context needs this; the leak is bounded to this rare stranded-thread failure path.
-    if (_process.remote().hijackThreadStranded())
-        _pAContext.Release();
-
+    // A worker exec that timed out, or a hijacked thread stranded in the RPC codecave, can still
+    // dereference an image's activation-context block when it resumes. Each such failed exec disowns
+    // that image's block (DisownActCtxOnFailedExec in CreateActx / RunModuleInitializers /
+    // ProbeRemoteSxS), so reset() dropping the images here frees no memory out from under the thread.
     reset();
     _process.remote().reset();
 }

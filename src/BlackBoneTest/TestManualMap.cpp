@@ -91,6 +91,16 @@ namespace Testing
             RollsBackImageOnFailedAttach( GetTestHelperHost64(), GetTestHelperDll64() );
         }
 
+        TEST_METHOD( PerImageActivationContext32 )
+        {
+            PerImageActivationContext( GetTestHelperHost32(), GetTestHelperDll32() );
+        }
+
+        TEST_METHOD( PerImageActivationContext64 )
+        {
+            PerImageActivationContext( GetTestHelperHost64(), GetTestHelperDll64() );
+        }
+
         TEST_METHOD( UnmapReportsWorkerDetachTimeout32 )
         {
             UnmapReportsWorkerDetachTimeout( GetTestHelperHost32(), GetTestHelperDll32() );
@@ -117,10 +127,10 @@ namespace Testing
         // reclaims the environment while the borrowed thread is still inside the injected call chain.
         // This covers both the timeout reported as a failure and a later map step reclaiming memory
         // before the thread left it. When the gate is released the thread runs the rest of the blob -
-        // which reads MMap's activation-context block (RtlDeactivateActivationContext) and the RPC
-        // buffers, then jumps back - so a clean resume proves both the codecave buffers and _pAContext
-        // were disowned rather than freed. The DLL carries a manifest, so the activation context is
-        // created and exercised; mapping without NoSxS is deliberate.
+        // which reads the image's activation-context block (RtlDeactivateActivationContext) and the
+        // RPC buffers, then jumps back - so a clean resume proves both the codecave buffers and that
+        // activation-context block were disowned rather than freed. The DLL carries a manifest, so the
+        // activation context is created and exercised; mapping without NoSxS is deliberate.
         TEST_METHOD( ReclaimCodecaveWaitsForStrandedHijackThread64 )
         {
             Process& proc = _proc;
@@ -180,7 +190,8 @@ namespace Testing
 
             // Release the gate: DllMain returns, the thread runs the rest of the blob (deactivates the
             // activation context, writes _userData, signals), then jumps back to its loop. If the
-            // codecave buffers or _pAContext had been freed, it would fault on reclaimed memory.
+            // codecave buffers or its activation-context block had been freed, it would fault on
+            // reclaimed memory.
             AssertEx::NtSuccess( gate->Write<DWORD>( 0, 1 ) );
             Sleep( 1000 );
             AssertEx::IsTrue( proc.valid(), L"Reclaimed codecave crashed the hijacked thread after it resumed" );
@@ -392,6 +403,129 @@ namespace Testing
         }
 
     private:
+        // Two manifest-bearing images, each mapped as an independent top-level image (ForceRemap),
+        // then a third manifest-bearing map that fails after its own CreateActx ran (a SecurityCookie
+        // above the user address space fails InitializeCookie). Each image's injected DllMain records
+        // the activation context active during its own DLL_PROCESS_DETACH. A single shared block makes
+        // every image detach under the newest context (and the failed third frees an earlier block),
+        // so distinct non-zero handles prove each image kept and detached under its own context.
+        void PerImageActivationContext( const std::wstring& hostPath, const std::wstring& dllPath )
+        {
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( hostPath, true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+
+            // Each image's DllMain stores the handle GetCurrentActCtx returns on its detach here.
+            auto slotA = proc.memory().Allocate( sizeof( uint64_t ), PAGE_READWRITE );
+            AssertEx::NtSuccess( slotA.status );
+            AssertEx::NtSuccess( slotA->Write<uint64_t>( 0, 0 ) );
+            auto slotB = proc.memory().Allocate( sizeof( uint64_t ), PAGE_READWRITE );
+            AssertEx::NtSuccess( slotB.status );
+            AssertEx::NtSuccess( slotB->Write<uint64_t>( 0, 0 ) );
+
+            auto [buf, size] = GetFileData( dllPath );
+            AssertEx::IsNotZero( size );
+            pe::PEImage fixture;
+            AssertEx::NtSuccess( fixture.Load( buf.get(), size, true ) );
+            const auto entryPoint = fixture.ResolveRVAToVA( static_cast<uintptr_t>(fixture.entryPoint( 0 )) );
+            AssertEx::IsNotZero( entryPoint );
+            const auto mtype = fixture.mType();
+            fixture.Release();
+
+            // kernel32!GetCurrentActCtx returns the context on top of the calling thread's activation
+            // stack - the one RtlActivateActivationContext pushed around DllMain.
+            auto kernel32 = proc.modules().GetModule( L"kernel32.dll", LdrList, mtype );
+            AssertEx::IsNotNull( kernel32.get(), L"Target kernel32" );
+            auto pGetCurrentActCtx = proc.modules().GetExport( kernel32, "GetCurrentActCtx" );
+            AssertEx::NtSuccess( pGetCurrentActCtx.status );
+            AssertEx::IsNotZero( pGetCurrentActCtx->procAddress, L"GetCurrentActCtx export" );
+
+            // Entry stub: on DLL_PROCESS_DETACH store the active activation context into 'slot', then
+            // return TRUE; on any other reason just return TRUE.
+            auto writeDetachProbe = [&]( ptr_t slot )
+            {
+                using namespace asmjit::x86;
+                auto helper = AsmFactory::GetAssembler( mtype );
+                auto& code = *helper->assembler();
+                auto skip = code.new_label();
+
+                if (mtype == mt_mod32)
+                {
+                    code.mov( eax, dword_ptr( esp, 8 ) );                    // dwReason
+                    code.cmp( eax, DLL_PROCESS_DETACH );
+                    code.jne( skip );
+                    code.push( static_cast<uint32_t>(slot) );                // HANDLE* lphActCtx
+                    code.mov( eax, static_cast<uint32_t>(pGetCurrentActCtx->procAddress) );
+                    code.call( eax );                                        // stdcall: callee pops its arg
+                    code.bind( skip );
+                    code.mov( eax, TRUE );
+                    code.ret( 3 * sizeof( DWORD ) );
+                }
+                else
+                {
+                    code.cmp( edx, DLL_PROCESS_DETACH );                     // rdx = dwReason
+                    code.jne( skip );
+                    code.sub( rsp, 0x28 );                                   // shadow space + 16-byte alignment
+                    code.mov( rcx, slot );                                   // HANDLE* lphActCtx
+                    code.mov( rax, pGetCurrentActCtx->procAddress );
+                    code.call( rax );
+                    code.add( rsp, 0x28 );
+                    code.bind( skip );
+                    code.mov( eax, TRUE );
+                    code.ret();
+                }
+
+                auto entryCode = IAsmHelper::Finalize( code, 0 );
+                AssertEx::NtSuccess( entryCode.status );
+                AssertEx::IsTrue( entryPoint + entryCode->size() <= reinterpret_cast<uintptr_t>(buf.get() + size) );
+                memcpy( reinterpret_cast<void*>(entryPoint), entryCode->data(), entryCode->size() );
+            };
+
+            // Not NoSxS, so each image gets its own activation context. NoTLS/NoExceptions keep the
+            // injected DllMain the only code that runs for the image.
+            writeDetachProbe( slotA->ptr() );
+            auto imageA = proc.mmap().MapImage( size, buf.get(), false, ForceRemap | NoTLS | NoExceptions );
+            AssertEx::NtSuccess( imageA.status );
+            AssertEx::IsNotNull( imageA.result().get(), L"First mapped image" );
+
+            writeDetachProbe( slotB->ptr() );
+            auto imageB = proc.mmap().MapImage( size, buf.get(), false, ForceRemap | NoTLS | NoExceptions );
+            AssertEx::NtSuccess( imageB.status );
+            AssertEx::IsNotNull( imageB.result().get(), L"Second mapped image" );
+
+            // Fail a third manifest-bearing map inside the map, after its own CreateActx ran: a
+            // SecurityCookie above the target's user address space fails InitializeCookie. The shared
+            // block would be freed under an earlier image here; per-image blocks leave A and B intact.
+            auto [badBuf, badSize] = GetFileData( dllPath );
+            AssertEx::IsNotZero( badSize );
+            pe::PEImage badPe;
+            AssertEx::NtSuccess( badPe.Load( badBuf.get(), badSize, true ) );
+            auto loadCfg = badPe.DirectoryAddress( IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG );
+            AssertEx::IsNotZero( loadCfg, L"LoadConfig directory" );
+            if (mtype == mt_mod64)
+                reinterpret_cast<PIMAGE_LOAD_CONFIG_DIRECTORY64>(loadCfg)->SecurityCookie = 0x8000000000000000ULL;
+            else
+                reinterpret_cast<PIMAGE_LOAD_CONFIG_DIRECTORY32>(loadCfg)->SecurityCookie = 0xC0000000U;
+            badPe.Release();
+
+            auto failed = proc.mmap().MapImage( badSize, badBuf.get(), false, NoTLS | NoExceptions );
+            AssertEx::IsFalse( NT_SUCCESS( failed.status ), L"Third map should fail in InitializeCookie" );
+            AssertEx::IsTrue( proc.valid(), L"Target died during the failed third map" );
+
+            // Unmap newest-first: each image detaches under its own recorded context.
+            AssertEx::NtSuccess( proc.mmap().UnmapAllModules() );
+
+            auto handleA = proc.memory().Read<uint64_t>( slotA->ptr() );
+            AssertEx::NtSuccess( handleA.status );
+            auto handleB = proc.memory().Read<uint64_t>( slotB->ptr() );
+            AssertEx::NtSuccess( handleB.status );
+
+            AssertEx::IsNotZero( handleA.result(), L"First image detached without an active activation context" );
+            AssertEx::IsNotZero( handleB.result(), L"Second image detached without an active activation context" );
+            AssertEx::IsTrue( handleA.result() != handleB.result(),
+                              L"Both images detached under the same activation context" );
+        }
+
         void FailedTreeInsertionFailsReference( const std::wstring& host, eModType type )
         {
             Process& proc = _proc;

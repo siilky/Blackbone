@@ -152,6 +152,7 @@ struct ImageContext
 
     pe::PEImage    peImage;                 // PE image data
     MemBlock       imgMem;                  // Target image memory region
+    MemBlock       actCtx;                  // SxS activation context region in the target (valid for a manifest-bearing image)
     NtLdrEntry     ldrEntry;                // Native loader module information
     vecPtr         tlsCallbacks;            // TLS callback routines
     ptr_t          pExpTableAddr = 0;       // Exception table address (amd64 only)
@@ -222,7 +223,7 @@ public:
     /// <summary>
     /// Reset local data
     /// </summary>
-    BLACKBONE_API inline void reset() { _images.clear(); _pAContext.Reset(); _usedBlocks.clear(); }
+    BLACKBONE_API inline void reset() { _images.clear(); _usedBlocks.clear(); }
 private:
     /// <summary>
     /// Manually map PE image into underlying target process
@@ -352,24 +353,34 @@ private:
     call_result_t<ModuleDataPtr> FindOrMapDependency( ImageContextPtr pImage, std::wstring& path );
 
     /// <summary>
-    /// Create activation context
-    /// Target memory layout:
+    /// Create the image's SxS activation context in the target process.
+    /// Target memory layout of pImage->actCtx:
     /// -----------------------------
     /// | hCtx | ACTCTX | file_path |
     /// -----------------------------
     /// </summary>
-    /// <param name="path">Manifest container path</param>
-    /// <param name="id">Manifest resource id</param>
-    /// <param name="asImage">if true - 'path' points to a valid PE file, otherwise - 'path' points to separate manifest file</param>
-    /// <returns>true on success</returns>
-    NTSTATUS CreateActx( const pe::PEImage& image );
+    /// <param name="pImage">Image whose manifest drives the context; the result is stored in pImage->actCtx</param>
+    /// <returns>Status code</returns>
+    NTSTATUS CreateActx( ImageContextPtr pImage );
+
+    /// <summary>
+    /// Disown an image's activation-context block after a worker exec that created or activated it
+    /// returned failure. A timed-out ordinary worker or a hijacked thread stranded in the RPC codecave
+    /// may still dereference that block (CreateActCtxW, or RtlActivate/DeactivateActivationContext
+    /// around DllMain); unless the thread is terminated, a teardown that drops this image would free
+    /// the block under it. Leaking it (own=false) is the safe side of the trade. A no-op when the
+    /// image has no context block.
+    /// </summary>
+    /// <param name="pImage">Image whose context the just-failed exec referenced</param>
+    void DisownActCtxOnFailedExec( ImageContextPtr pImage );
 
     /// <summary>
     /// Do SxS path probing in the target process
     /// </summary>
+    /// <param name="pImage">Importing image whose activation context the probe runs under</param>
     /// <param name="path">Path to probe</param>
     /// <returns>Status code</returns>
-    NTSTATUS ProbeRemoteSxS( std::wstring& path );
+    NTSTATUS ProbeRemoteSxS( ImageContextPtr pImage, std::wstring& path );
 
     /// <summary>
     /// Hide memory VAD node
@@ -397,7 +408,6 @@ private:
     class Process&  _process;               // Target process manager
     MExcept         _expMgr;                // Exception handler manager
     vecImageCtx     _images;                // Mapped images
-    MemBlock        _pAContext;             // SxS activation context memory address
     MapCallback     _mapCallback = nullptr; // Loader callback for adding image into loader lists
     void*           _userContext = nullptr; // user context for _ldrCallback       
 

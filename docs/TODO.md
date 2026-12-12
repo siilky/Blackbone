@@ -2,7 +2,6 @@
 
 - [Verify the activation context path for x64 images in WOW64 targets](#verify-the-activation-context-path-for-x64-images-in-wow64-targets)
 - [Verify and fix the CLR stub ABI in `ProcessModules::InjectPureIL`](#verify-and-fix-the-clr-stub-abi-in-processmodulesinjectpureil)
-- [Keep one activation context per mapped image](#keep-one-activation-context-per-mapped-image)
 - [Support current Windows builds in the driver](#support-current-windows-builds-in-the-driver)
 - [Cover native 32-bit Windows in the ntdll fingerprint catalog](#cover-native-32-bit-windows-in-the-ntdll-fingerprint-catalog)
 - [Install the WDK in the driver workflow](#install-the-wdk-in-the-driver-workflow)
@@ -23,12 +22,6 @@
 - **Problem**: the generated stub passes the vtable address instead of the COM interface pointer as `this` to `ICLRMetaHost::GetRuntime`. Its nested `ReleaseInterface` helper calls `Release` on x64 without reserving its own shadow space or restoring the required call-site stack alignment. The assembler follows the target's bitness, but the call register, prologue, interface-pointer sizes and vtable offsets follow the host build, so mixed-bitness calls can generate incompatible code or layouts. These mismatches are established from source; concrete CLR failures have not been reproduced, and current tests cover only failures before CLR execution.
 - **Action**: add a minimal .NET Framework fixture, reproduce the affected public call paths, and correct the receiver, nested call frame and target-dependent code generation. Preserve the separation between host NTSTATUS, CLR HRESULT and the managed return value. Reject any unsupported host/target combination explicitly before emitting or executing incompatible code.
 - **Done when**: tests exercise x86 and x64 targets from both host architectures and verify the managed return value (including nonzero values), the original HRESULT from failing CLR steps through interface cleanup, and safe interface release. Every supported combination passes; unsupported combinations are documented and return an explicit failure status.
-
-## Keep one activation context per mapped image
-
-- **Problem**: `MMap` holds one activation context block, `_pAContext`, for all images. `MMap::CreateActx` replaces it for every manifest-bearing image, which frees the block of the image mapped before; `RunModuleInitializers` then activates the newest context around `DLL_PROCESS_ATTACH` and `DLL_PROCESS_DETACH` of every image, including those with another manifest. When `CreateActx` fails after the replacement, the block is freed or left zeroed, so images mapped earlier lose their context for detach. The effect has been established from source and not reproduced.
-- **Action**: store the activation context block per image and activate that image's context in its own initializer run, including the unmap detach, and make a failed `CreateActx` leave the contexts of other images in place.
-- **Done when**: a test maps two manifest-bearing images, fails a third, and observes each image's detach running in its own activation context.
 
 ## Support current Windows builds in the driver
 
