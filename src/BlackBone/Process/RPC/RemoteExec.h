@@ -230,6 +230,14 @@ private:
     call_result_t<DWORD> CreateWorkerThread();
 
     /// <summary>
+    /// Force-terminate the owned worker stranded inside a timed-out dispatch and spawn a replacement.
+    /// The worker is confirmed gone before returning, so a caller rolling a failed map back can reclaim
+    /// the memory the stranded worker was executing and reading without a use-after-free, and later
+    /// cleanup RPC still has a live worker. Only for the dedicated worker, never a hijacked thread.
+    /// </summary>
+    void ReplaceStrandedWorker();
+
+    /// <summary>
     /// Create event to synchronize APC procedures
     /// </summary>
     /// <returns>Status code</returns>
@@ -283,7 +291,7 @@ private:
 
     ThreadPtr _workerThread;    // Worker thread handle
     ThreadPtr _hijackThread;    // Thread to use for hijacking  
-    HANDLE    _hWaitEvent;      // APC sync event handle
+    HANDLE    _hWaitEvent[2];   // Per-buffer APC sync events, one per ping-pong buffer. See SwitchActiveBuffer().
     MemBlock  _workerCode;      // Worker thread address space
     MemBlock  _userCode[2];     // Codecave for code execution
     MemBlock  _userData[2];     // Region to store copied structures and strings

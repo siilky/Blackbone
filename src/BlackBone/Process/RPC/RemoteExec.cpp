@@ -29,7 +29,7 @@ RemoteExec::RemoteExec( Process& proc )
     , _mods( _process.modules() )
     , _memory( _process.memory() )
     , _threads( _process.threads() )
-    , _hWaitEvent( NULL )
+    , _hWaitEvent{ nullptr, nullptr }
     , _currentBufferIdx( 0 )
     , _hijackStranded( false )
 {
@@ -191,7 +191,7 @@ NTSTATUS RemoteExec::ExecInWorkerThread( PVOID pCode, size_t size, uint64_t& cal
         return ExecInAnyThread( pCode, size, callResult, _hijackThread );
 
     // Created by CreateRPCEnvironment( Worker_CreateNew, true )
-    if (!_workerThread || !_hWaitEvent)
+    if (!_workerThread || !_hWaitEvent[_currentBufferIdx])
         return STATUS_INVALID_PARAMETER;
 
     // Write code
@@ -205,8 +205,11 @@ NTSTATUS RemoteExec::ExecInWorkerThread( PVOID pCode, size_t size, uint64_t& cal
     if (!NT_SUCCESS( status = _userData[_currentBufferIdx].Write<uint64_t>( RET_OFFSET, 0 ) ))
         return status;
 
-    if (_hWaitEvent)
-        ResetEvent( _hWaitEvent );
+    // Each ping-pong buffer has its own completion event. A dispatch that timed out leaves its worker
+    // running the queued APC, which signals that buffer's event late; waiting here on the current
+    // buffer's event keeps that stale signal from satisfying this dispatch (the two differ whenever
+    // SwitchActiveBuffer alternated them).
+    ResetEvent( _hWaitEvent[_currentBufferIdx] );
 
     auto pRemoteCode = _userCode[_currentBufferIdx].ptr();
 
@@ -217,10 +220,26 @@ NTSTATUS RemoteExec::ExecInWorkerThread( PVOID pCode, size_t size, uint64_t& cal
         // WaitForSingleObject reports a stuck worker as WAIT_TIMEOUT (0x102), which equals the
         // NT_SUCCESS value STATUS_TIMEOUT; returning it verbatim would mask the timeout as success.
         // Map it to a failure status the way ExecInAnyThread does.
-        const DWORD waitResult = WaitForSingleObject( _hWaitEvent, 30 * 1000 /*wait 30s*/ );
+        const DWORD waitResult = WaitForSingleObject( _hWaitEvent[_currentBufferIdx], 30 * 1000 /*wait 30s*/ );
         status = (waitResult == WAIT_OBJECT_0) ? STATUS_SUCCESS
                : (waitResult == WAIT_TIMEOUT) ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
-        callResult = _userData[_currentBufferIdx].Read<uint64_t>( RET_OFFSET, 0 );
+
+        if (NT_SUCCESS( status ))
+        {
+            callResult = _userData[_currentBufferIdx].Read<uint64_t>( RET_OFFSET, 0 );
+        }
+        else
+        {
+            // The worker never signaled: it is still running the queued APC and keeps dereferencing
+            // this call's buffers and the target memory the injected code touches. The worker is ours
+            // and terminable (a hijacked thread would not be), so stop it and confirm it is gone before
+            // returning - a caller that rolls a failed map back (MMap::failMap) then frees that memory
+            // only after the thread reading it is dead, closing the use-after-free a late return would
+            // open. The replacement keeps later cleanup RPC working. A worker stopped mid-call can
+            // orphan a lock the injected code held; this trades a guaranteed use-after-free for that
+            // narrower, call-dependent risk.
+            ReplaceStrandedWorker();
+        }
     }
     else
         return LastNtStatus();
@@ -245,15 +264,14 @@ NTSTATUS RemoteExec::ExecInAnyThread( PVOID pCode, size_t size, uint64_t& callRe
     _CONTEXT64 ctx64 = { 0 };
 
     // Created by CreateRPCEnvironment with bEvent
-    if (_hWaitEvent == NULL)
+    if (_hWaitEvent[_currentBufferIdx] == NULL)
         return STATUS_INVALID_PARAMETER;
     
     // Write code
     if (!NT_SUCCESS( status = CopyCode( pCode, size ) ))
         return status;
 
-    if (_hWaitEvent)
-        ResetEvent( _hWaitEvent );
+    ResetEvent( _hWaitEvent[_currentBufferIdx] );
 
     // Reflects only this dispatch: set again below if the thread cannot be proven out of the codecave.
     _hijackStranded = false;
@@ -371,7 +389,7 @@ NTSTATUS RemoteExec::ExecInAnyThread( PVOID pCode, size_t size, uint64_t& callRe
     // original instruction pointer, so there is nothing to wait for or reclaim.
     if (NT_SUCCESS( status ))
     {
-        const DWORD waitResult = WaitForSingleObject( _hWaitEvent, 20 * 1000 );
+        const DWORD waitResult = WaitForSingleObject( _hWaitEvent[_currentBufferIdx], 20 * 1000 );
 
         // The stub signals the event from inside the codecave and only afterwards restores the
         // registers and jumps back, so a signal does not yet mean the thread has left injected code.
@@ -594,12 +612,35 @@ call_result_t<DWORD> RemoteExec::CreateWorkerThread()
 
 
 /// <summary>
+/// Force-terminate a worker stranded in a timed-out dispatch and spawn a replacement.
+/// </summary>
+void RemoteExec::ReplaceStrandedWorker()
+{
+    // The worker is stuck inside the injected APC, not its delay loop, so the cooperative stop flag
+    // cannot reach it. Force-terminate and join: once the thread is gone it no longer reads the RPC
+    // buffers or executes the injected target memory, so a caller may reclaim them. _workerCode (the
+    // loop blob) is left intact, so CreateWorkerThread reuses it for the replacement. A creation
+    // failure leaves _workerThread null, and the next dispatch then returns STATUS_INVALID_PARAMETER
+    // instead of running on a dead worker.
+    if (_workerThread && _workerThread->valid())
+    {
+        _workerThread->Terminate();
+        _workerThread->Join();
+        _workerThread->Close();
+    }
+    _workerThread.reset();
+
+    CreateWorkerThread();
+}
+
+
+/// <summary>
 /// Create event to synchronize APC procedures
 /// </summary>
 /// <returns>Status code</returns>
 NTSTATUS RemoteExec::CreateAPCEvent()
 {         
-    if (_hWaitEvent)
+    if (_hWaitEvent[0] && _hWaitEvent[1])
         return STATUS_SUCCESS;
 
     // Unnamed: the target gets a duplicated handle, and a name would be global to the session,
@@ -614,18 +655,29 @@ NTSTATUS RemoteExec::CreateAPCEvent()
     obAttr.Length = sizeof(obAttr);
     obAttr.SecurityDescriptor = pDescriptor;
 
-    auto status = SAFE_NATIVE_CALL( NtCreateEvent, &_hWaitEvent, EVENT_ALL_ACCESS, &obAttr, 0, static_cast<BOOLEAN>(FALSE) );
-    if (!NT_SUCCESS( status ))
-        return status;
+    // One event per ping-pong buffer: a dispatch's completion is attributed to the buffer it ran in,
+    // so a late signal from a timed-out dispatch cannot satisfy the next dispatch, which waits on the
+    // other buffer's event. The matching remote handle lives in each buffer's EVENT_OFFSET slot, which
+    // the signaling stub reads at runtime.
+    for (int i = 0; i < 2; i++)
+    {
+        if (_hWaitEvent[i])
+            continue;
 
-    HANDLE hRemoteHandle = nullptr;
-    if (!DuplicateHandle( GetCurrentProcess(), _hWaitEvent, _process.core().handle(), &hRemoteHandle, 0, FALSE, DUPLICATE_SAME_ACCESS ))
-        return LastNtStatus();
+        auto status = SAFE_NATIVE_CALL( NtCreateEvent, &_hWaitEvent[i], EVENT_ALL_ACCESS, &obAttr, 0, static_cast<BOOLEAN>(FALSE) );
+        if (!NT_SUCCESS( status ))
+            return status;
 
-    status = _userData[0].Write( EVENT_OFFSET, sizeof( uintptr_t ), &hRemoteHandle );
-    if (!NT_SUCCESS( status ))
-        return status;
-    return _userData[1].Write( EVENT_OFFSET, sizeof( uintptr_t ), &hRemoteHandle );
+        HANDLE hRemoteHandle = nullptr;
+        if (!DuplicateHandle( GetCurrentProcess(), _hWaitEvent[i], _process.core().handle(), &hRemoteHandle, 0, FALSE, DUPLICATE_SAME_ACCESS ))
+            return LastNtStatus();
+
+        status = _userData[i].Write( EVENT_OFFSET, sizeof( uintptr_t ), &hRemoteHandle );
+        if (!NT_SUCCESS( status ))
+            return status;
+    }
+
+    return STATUS_SUCCESS;
 }
 
 /// <summary>
@@ -851,33 +903,40 @@ void RemoteExec::AddReturnWithEvent(
 /// </summary>
 void RemoteExec::TerminateWorker()
 {
-    // Close remote event handle
-    ptr_t hRemoteEvent = 0;
-    _userData[0].Read( EVENT_OFFSET, hRemoteEvent );
-    if (hRemoteEvent)
+    // Close the remote event handle each ping-pong buffer carries. A buffer a stranded hijack dispatch
+    // disowned is invalid, so its read yields nothing and that handle is left for the process teardown
+    // to reclaim.
+    for (auto& data : _userData)
     {
-        HANDLE hLocal = nullptr;
-        DuplicateHandle( 
-            _process.core().handle(), 
-            reinterpret_cast<HANDLE>(hRemoteEvent), 
-            GetCurrentProcess(),
-            &hLocal, 
-            0, false, 
-            DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS
-        );
+        ptr_t hRemoteEvent = 0;
+        data.Read( EVENT_OFFSET, hRemoteEvent );
+        if (hRemoteEvent)
+        {
+            HANDLE hLocal = nullptr;
+            DuplicateHandle(
+                _process.core().handle(),
+                reinterpret_cast<HANDLE>(hRemoteEvent),
+                GetCurrentProcess(),
+                &hLocal,
+                0, false,
+                DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS
+            );
 
-        if (hLocal)
-            CloseHandle( hLocal );
+            if (hLocal)
+                CloseHandle( hLocal );
 
-        _userData[0].Write( EVENT_OFFSET, 0ll );
-        _userData[1].Write( EVENT_OFFSET, 0ll );
+            data.Write( EVENT_OFFSET, 0ll );
+        }
     }
 
-    // Close event
-    if(_hWaitEvent)
+    // Close local events
+    for (auto& hEvent : _hWaitEvent)
     {
-        CloseHandle( _hWaitEvent );
-        _hWaitEvent = NULL;
+        if (hEvent)
+        {
+            CloseHandle( hEvent );
+            hEvent = NULL;
+        }
     }
 
     // Stop thread. An abrupt TerminateThread races the loader on native x64 and can stall the next

@@ -197,6 +197,69 @@ namespace Testing
             AssertEx::IsTrue( proc.valid(), L"Reclaimed codecave crashed the hijacked thread after it resumed" );
         }
 
+        // A worker dispatch that times out keeps its APC running and signals its own buffer's completion
+        // event late. Two guarantees are checked: (1) that stale signal must not satisfy the next
+        // dispatch - each ping-pong buffer owns its own event, and a shared event would wake the next
+        // dispatch on the late signal and report a spurious success against its unwritten result slot;
+        // (2) a timed-out worker is force-replaced, so the environment recovers and the stranded worker
+        // no longer blocks the queue or references memory a caller may reclaim.
+        //
+        // Dispatch 1 sleeps past the 30 s wait, so it times out. Dispatch 2 runs code that never
+        // signals and must report its own timeout, not consume dispatch 1's late signal. Dispatch 3 is
+        // a normal call that must succeed on the recovered worker and return its own result - only
+        // possible if the stranded workers were replaced rather than left blocking. Native x64 worker path.
+        TEST_METHOD( WorkerTimeoutDoesNotSatisfyNextDispatch64 )
+        {
+            Process& proc = _proc;
+            AssertEx::NtSuccess( proc.CreateAndAttach( GetTestHelperHost64(), true, false ) );
+            AssertEx::NtSuccess( proc.EnsureInit() );
+
+            if (proc.core().isWow64())
+                return;
+
+            AssertEx::NtSuccess( proc.remote().CreateRPCEnvironment( Worker_CreateNew, true ) );
+
+            auto kernel32 = proc.modules().GetModule( L"kernel32.dll" );
+            AssertEx::IsNotNull( kernel32.get() );
+            auto pSleep = proc.modules().GetExport( kernel32, "Sleep" );
+            AssertEx::NtSuccess( pSleep.status );
+
+            // Dispatch 1: Sleep(40 s) then signal. The 30 s wait times out while the worker is still
+            // sleeping, so it is reported as a timeout (not masked as success) and the worker is replaced.
+            auto a = AsmFactory::GetAssembler( AsmFactory::asm64 );
+            a->GenPrologue();
+            a->GenCall( pSleep->procAddress, { 40 * 1000 } );
+            proc.remote().AddReturnWithEvent( *a, mt_mod64 );
+            a->GenEpilogue();
+
+            uint64_t result1 = 0;
+            NTSTATUS status1 = proc.remote().ExecInWorkerThread( *a->assembler(), result1 );
+            AssertEx::AreEqual( STATUS_IO_TIMEOUT, status1, L"Parked worker dispatch must report a timeout, not success" );
+
+            // Dispatch 2: spin forever, never signaling. It must time out on its own; a shared event
+            // would let dispatch 1's late signal wake it and report a spurious success.
+            uint8_t spin[] = { 0xEB, 0xFE };
+            uint64_t result2 = 0;
+            NTSTATUS status2 = proc.remote().ExecInWorkerThread( spin, sizeof( spin ), result2 );
+            AssertEx::AreEqual( STATUS_IO_TIMEOUT, status2, L"Later worker dispatch consumed the timed-out call's late signal" );
+
+            // Dispatch 3: a normal call returning a sentinel. It must succeed and return its own result,
+            // which is only possible if the stranded workers were replaced rather than left blocking.
+            constexpr uint64_t sentinel = 0x1234;
+            auto b = AsmFactory::GetAssembler( AsmFactory::asm64 );
+            b->GenPrologue();
+            (*b)->mov( asmjit::x86::eax, static_cast<uint32_t>(sentinel) );
+            proc.remote().AddReturnWithEvent( *b, mt_mod64 );
+            b->GenEpilogue();
+
+            uint64_t result3 = 0;
+            NTSTATUS status3 = proc.remote().ExecInWorkerThread( *b->assembler(), result3 );
+            AssertEx::NtSuccess( status3, L"Worker did not recover after a timed-out dispatch" );
+            AssertEx::AreEqual<uint64_t>( sentinel, result3, L"Recovered dispatch returned a stale or wrong result" );
+
+            AssertEx::IsTrue( proc.valid(), L"Target died during the worker-timeout attribution test" );
+        }
+
         // The native x64 ExecInAnyThread trampoline must present the injected call with a
         // 16-byte-aligned stack no matter where the hijacked thread was suspended. Park the hijack
         // target deliberately on a 16-byte boundary (rsp % 16 == 0) and have the injected DllMain
