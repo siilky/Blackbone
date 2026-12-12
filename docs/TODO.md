@@ -6,7 +6,6 @@
 - [Cover native 32-bit Windows in the ntdll fingerprint catalog](#cover-native-32-bit-windows-in-the-ntdll-fingerprint-catalog)
 - [Install the WDK in the driver workflow](#install-the-wdk-in-the-driver-workflow)
 - [Resume the hijacked thread when `ExecInAnyThread` throws](#resume-the-hijacked-thread-when-execinanythread-throws)
-- [Clarify the APC argument passed to the RPC worker payload](#clarify-the-apc-argument-passed-to-the-rpc-worker-payload)
 - [Encode far `JumpMovRegRet` jumps for x64 targets from an x86 host](#encode-far-jumpmovregret-jumps-for-x64-targets-from-an-x86-host)
 - [Fail `RemoteLocalHook` hooks whose displaced prologue cannot be copied](#fail-remotelocalhook-hooks-whose-displaced-prologue-cannot-be-copied)
 - [Zero-extend host pointers passed to 64-bit code from an x86 host](#zero-extend-host-pointers-passed-to-64-bit-code-from-an-x86-host)
@@ -46,12 +45,6 @@
 - **Problem**: `RemoteExec::ExecInAnyThread( PVOID, size_t, ... )` suspends the target thread, builds the context-switch wrapper, and resumes the thread only on paths that return. Two calls inside that interval throw `std::bad_alloc` on host memory exhaustion: `AsmFactory::GetAssembler` (allocation, or `IAsmHelper` construction when the AsmJit holder cannot initialize) and `IAsmHelper::Finalize` (its result vector). An exception unwinds past `Resume`, so the target thread stays suspended for good. The assembler creation already threw inside this interval before the AsmJit upgrade; the upgrade added the finalization.
 - **Action**: make every exit from the suspended interval resume the thread, including exceptions, without changing the throwing contract of `GetAssembler` and `Finalize` or the returned statuses. Prefer building the wrapper before `Suspend` where the saved instruction pointer allows it; otherwise resume through a scope-bound guard.
 - **Done when**: every path from `Suspend` to the return of `ExecInAnyThread` resumes the thread, and a temporary fault injection that throws right after `Suspend` leaves the target thread running.
-
-## Clarify the APC argument passed to the RPC worker payload
-
-- **Problem**: `RemoteExec::ExecInWorkerThread( PVOID, size_t, ... )` queues the payload on the worker thread with `QueueApcT( _workerThread->handle(), pRemoteCode, pRemoteCode )`, which reaches `NtQueueApcThread` as `ApcRoutine = pRemoteCode` and `ApcArgument1 = pRemoteCode`; the user-mode APC dispatcher then enters the payload with `pRemoteCode` as its first argument. A source `TODO` on that call questions why the code address is passed as its own argument. The payloads generated for this path (`PrepareCallAssembly` + `AddReturnWithEvent`, and the manual-map initializer blobs) reach `_userData` through absolute addresses fixed at finalization, and the worker path is exercised by every default `MapImage` and the manual-map tests regardless of the argument's value, so no current payload appears to read it. Whether any payload consumes `ApcArgument1`, and whether passing the code address rather than the `_userData` pointer or zero is deliberate, is unverified.
-- **Action**: establish whether any generated worker-APC payload reads its first argument. If none does, pass a meaningful value (the `_userData` block the payload operates on, or zero) and remove the stale `TODO`; if one does, document the contract at the call site instead.
-- **Done when**: the argument passed to `NtQueueApcThread` on the worker path has a documented reason, the source `TODO` is resolved, and the manual-map and remote-call tests on x86 and x64 targets stay green.
 
 ## Encode far `JumpMovRegRet` jumps for x64 targets from an x86 host
 

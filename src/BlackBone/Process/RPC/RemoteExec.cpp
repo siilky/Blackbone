@@ -213,9 +213,13 @@ NTSTATUS RemoteExec::ExecInWorkerThread( PVOID pCode, size_t size, uint64_t& cal
 
     auto pRemoteCode = _userCode[_currentBufferIdx].ptr();
 
-    // Execute code in thread context
-    // TODO: Find out why am I passing pRemoteCode as an argument???
-    if (NT_SUCCESS( _process.core().native()->QueueApcT( _workerThread->handle(), pRemoteCode, pRemoteCode ) ))
+    // Queue the payload as a user APC on the worker. It is entered with its _userData block as
+    // ApcArgument1, matching how ExecInNewThread hands _userData to the thread it starts. Every
+    // worker payload (PrepareCallAssembly, AddReturnWithEvent, the manual-map initializer blobs)
+    // reaches _userData through absolute addresses fixed at finalization and does not read the
+    // argument; passing the block keeps the entry contract identical on both exec paths and hands any
+    // reader a usable pointer rather than the code address.
+    if (NT_SUCCESS( _process.core().native()->QueueApcT( _workerThread->handle(), pRemoteCode, _userData[_currentBufferIdx].ptr() ) ))
     {
         // WaitForSingleObject reports a stuck worker as WAIT_TIMEOUT (0x102), which equals the
         // NT_SUCCESS value STATUS_TIMEOUT; returning it verbatim would mask the timeout as success.
