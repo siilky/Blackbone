@@ -144,7 +144,15 @@ call_result_t<MemBlock> MemBlock::AllocateClosest(
 
     while (left != 0)
     {
-        if (desired - left < right - desired  &&  left >= leftLimit  &&  left != 0)
+        // Advance whichever candidate currently sits nearer desired. right rounds down to the
+        // granularity, so for an unaligned desired it starts below it; computing its distance as the
+        // unsigned (right - desired) would wrap to a huge value and wedge every iteration onto the
+        // left branch, marching away from the nearer free space on the right. left only decreases
+        // from <= desired, so desired - left never wraps.
+        const ptr_t distLeft  = desired - left;
+        const ptr_t distRight = right >= desired ? right - desired : desired - right;
+
+        if (distLeft < distRight  &&  left >= leftLimit  &&  left != 0)
         {
             // Look to the left
             if (process.core().native()->VirtualQueryExT( left, &minfo ))

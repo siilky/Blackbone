@@ -62,6 +62,41 @@ namespace Testing
             VirtualQuery( p, &mbi, sizeof( mbi ) );
             return mbi.Protect;
         }
+
+        // Reserve the closest block to an address, return where it landed, and release it again.
+        ptr_t ClosestAddr( ProcessMemory& mem, ptr_t desired )
+        {
+            auto block = mem.AllocateClosest( 0x1000, PAGE_EXECUTE_READWRITE, desired );
+            if (!block)
+                return 0;
+
+            ptr_t addr = block.result().ptr();
+            block.result().Free();
+            return addr;
+        }
+
+        // Carve a controlled layout: reserve a 3 MiB range, release it, then re-occupy only a 512 KiB
+        // block in its middle. Both sides of that block are then known-free regardless of the rest of
+        // the address space, so the nearest free granule to a target inside the block is on whichever
+        // side is closer - the signal these tests need without depending on ambient memory. The caller
+        // frees occ; occ is null if setup lost the race for the freed range.
+        struct OccupiedWithFreeSides { LPVOID occ; ptr_t occBase; size_t occSize; };
+
+        OccupiedWithFreeSides MakeOccupiedWithFreeSides()
+        {
+            constexpr size_t total = 0x300000, occSize = 0x80000;
+            auto* reserve = VirtualAlloc( nullptr, total, MEM_RESERVE, PAGE_NOACCESS );
+            if (!reserve)
+                return { nullptr, 0, 0 };
+
+            const ptr_t base = reinterpret_cast<uintptr_t>(reserve);
+            VirtualFree( reserve, 0, MEM_RELEASE );
+
+            const ptr_t occBase = base + 0x100000;
+            auto* occ = VirtualAlloc( reinterpret_cast<LPVOID>(static_cast<uintptr_t>(occBase)), occSize,
+                                      MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE );
+            return { occ, occBase, occSize };
+        }
     }
 
     TEST_CLASS( RemoteLocalHookTest )
@@ -300,6 +335,39 @@ namespace Testing
             }
 
             AssertEx::IsTrue( hi - lo <= 0x10000, L"trampolines were not packed into one arena" );
+        }
+
+        // AllocateClosest must probe the side nearer an unaligned target. With the target in the top
+        // granule of an occupied block whose two sides are free, the nearer free space is just above it,
+        // so the block must land above the target instead of marching down across the whole block. This
+        // is the case the signed distance fix repairs: the old unsigned (right - desired) wrapped and
+        // always scanned left.
+        TEST_METHOD( UnalignedTargetWithFreeAboveGoesRight )
+        {
+            auto sb = MakeOccupiedWithFreeSides();
+            AssertEx::IsTrue( sb.occ != nullptr );
+
+            const ptr_t desired = sb.occBase + sb.occSize - 0x8000 + 0x40;   // unaligned, near the top edge
+            const ptr_t addr = ClosestAddr( _proc.memory(), desired );
+            VirtualFree( sb.occ, 0, MEM_RELEASE );
+
+            AssertEx::IsNotZero( addr );
+            AssertEx::IsTrue( addr > desired, L"closest allocation marched to the far side of an unaligned target" );
+        }
+
+        // Inverse side: nearer free space below an unaligned target. The block must land below it,
+        // guarding the fix against over-correcting into an always-scan-right choice.
+        TEST_METHOD( UnalignedTargetWithFreeBelowGoesLeft )
+        {
+            auto sb = MakeOccupiedWithFreeSides();
+            AssertEx::IsTrue( sb.occ != nullptr );
+
+            const ptr_t desired = sb.occBase + 0x40;   // unaligned, near the bottom edge
+            const ptr_t addr = ClosestAddr( _proc.memory(), desired );
+            VirtualFree( sb.occ, 0, MEM_RELEASE );
+
+            AssertEx::IsNotZero( addr );
+            AssertEx::IsTrue( addr < desired, L"closest allocation ignored the nearer free space below the target" );
         }
 
     private:
