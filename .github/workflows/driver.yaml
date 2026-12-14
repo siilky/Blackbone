@@ -5,6 +5,11 @@ on:
     - '.github/**'
     - 'src/BlackBoneDrv/**'
 
+env:
+  # The windows-latest image ships Visual Studio without the WDK headers and libraries,
+  # so the kit is taken from NuGet. Keep the SDK and WDK packages on the same version.
+  WDK_VERSION: 10.0.28000.3231
+
 jobs:
   driver:
     name: Build driver
@@ -14,9 +19,49 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v1
+        uses: actions/checkout@v4
       - name: Add msbuild to PATH
-        uses: microsoft/setup-msbuild@v1.0.2
+        uses: microsoft/setup-msbuild@v2
+      - name: Install WDK from NuGet
+        shell: pwsh
+        run: |
+          $kit = Join-Path $env:RUNNER_TEMP 'wdk'
+          New-Item -ItemType Directory -Force -Path $kit | Out-Null
+          @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <packages>
+            <package id="Microsoft.Windows.SDK.CPP" version="$env:WDK_VERSION" />
+            <package id="Microsoft.Windows.SDK.CPP.x64" version="$env:WDK_VERSION" />
+            <package id="Microsoft.Windows.WDK.x64" version="$env:WDK_VERSION" />
+          </packages>
+          "@ | Set-Content -Encoding utf8 (Join-Path $kit 'packages.config')
+          nuget install (Join-Path $kit 'packages.config') -OutputDirectory $kit -NonInteractive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          function Find-Build([string] $id, [string] $file) {
+            $path = Join-Path $kit "$id.$env:WDK_VERSION\build\native\$file"
+            if (-not (Test-Path $path)) { throw "Missing $path" }
+            return $path
+          }
+          $wdkProps   = Find-Build 'Microsoft.Windows.WDK.x64'     'Microsoft.Windows.WDK.x64.props'
+          $sdkX64     = Find-Build 'Microsoft.Windows.SDK.CPP.x64' 'Microsoft.Windows.SDK.cpp.x64.props'
+          $sdkProps   = Find-Build 'Microsoft.Windows.SDK.CPP'     'Microsoft.Windows.SDK.cpp.props'
+          $sdkTargets = Find-Build 'Microsoft.Windows.SDK.CPP'     'Microsoft.Windows.SDK.cpp.targets'
+
+          # Wire the packages into the driver project the way a NuGet install would,
+          # without changing the project for local builds that use an installed WDK.
+          @"
+          <Project>
+            <Import Project="$wdkProps" />
+            <Import Project="$sdkX64" />
+            <Import Project="$sdkProps" />
+          </Project>
+          "@ | Set-Content -Encoding utf8 src\BlackBoneDrv\Directory.Build.props
+          @"
+          <Project>
+            <Import Project="$sdkTargets" />
+          </Project>
+          "@ | Set-Content -Encoding utf8 src\BlackBoneDrv\Directory.Build.targets
       - name: Build
         shell: cmd
         run: |

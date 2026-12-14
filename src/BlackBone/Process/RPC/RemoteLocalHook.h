@@ -50,42 +50,42 @@ private:
 	#pragma pack(pop)
 
 public:
-    RemoteLocalHook( class Process& process );
-    ~RemoteLocalHook();
+    BLACKBONE_API RemoteLocalHook( class Process& process );
+    BLACKBONE_API ~RemoteLocalHook();
 
-    void SetJumpStrategy(eJumpStrategy strategy);
-    void SetJumpRegister( asmjit::x86::Gp reg );
+    BLACKBONE_API void SetJumpStrategy(eJumpStrategy strategy);
+    BLACKBONE_API void SetJumpRegister( asmjit::x86::Gp reg );
 
     /// <summary>
     /// Install remote hook using emitted code.
     /// Consumes <paramref name="hook"/>'s attached CodeHolder on both success and failure; do not reuse or retry.
     /// </summary>
-    NTSTATUS SetHook( ptr_t address, asmjit::x86::Assembler& hook );
+    BLACKBONE_API NTSTATUS SetHook( ptr_t address, asmjit::x86::Assembler& hook );
     /// <summary>
     /// Restore the original prologue and free the trampoline block (Disable() then Free()).
     /// </summary>
-    NTSTATUS Restore();
+    BLACKBONE_API NTSTATUS Restore();
 
     /// <summary>
     /// Restore the original prologue while keeping the trampoline block allocated and executable.
     /// A no-op returning STATUS_SUCCESS when the hook is not installed.
     /// </summary>
-    NTSTATUS Disable();
+    BLACKBONE_API NTSTATUS Disable();
 
     /// <summary>
     /// Free the trampoline block. Fails without freeing while the hook is still installed.
     /// </summary>
-    NTSTATUS Free();
+    BLACKBONE_API NTSTATUS Free();
 
     /// <summary>
     /// Disown the trampoline block: the remote pages stay mapped and untouched on destruction,
     /// whether the detour is still installed or already Disable()d.
     /// </summary>
-    void Release();
+    BLACKBONE_API void Release();
 
-    NTSTATUS PrepareHook( ptr_t address, size_t maxHookSize );
+    BLACKBONE_API NTSTATUS PrepareHook( ptr_t address, size_t maxHookSize );
 
-    size_t GetDisplacedOriginalCode( uint8_t* code = nullptr );
+    BLACKBONE_API size_t GetDisplacedOriginalCode( uint8_t* code = nullptr );
 
     bool isHooked() const { return _hooked; }
 
