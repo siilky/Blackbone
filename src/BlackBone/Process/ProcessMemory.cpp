@@ -33,10 +33,11 @@ ProcessMemory::ProcessMemory( Process* process )
 
 ProcessMemory::~ProcessMemory()
 {
-    // A non-zero live-hook count means at least one target prologue still jumps into arena memory;
-    // freeing the arenas would be a use-after-free in the target. Disown them so the reservations
-    // stay mapped (the target reclaims them on exit), mirroring RemoteLocalHook::Release. With no
-    // live detour the arenas own their reservations and free them normally on destruction.
+    // A non-zero live-hook count means at least one detour's trampoline has not been Freed, so a target
+    // prologue may still jump into it or a thread may still be running inside it; freeing the arenas would
+    // be a use-after-free in the target. Disown them so the reservations stay mapped (the target reclaims
+    // them on exit), mirroring RemoteLocalHook::Release. Only once every detour is Freed (its trampoline
+    // proven unused) do the arenas own their reservations and free them normally on destruction.
     if (_liveLocalHooks != 0)
         for (auto& arena : _trampolineArenas)
             arena.block.Release();

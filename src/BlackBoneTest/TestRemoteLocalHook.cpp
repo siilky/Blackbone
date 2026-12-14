@@ -231,10 +231,11 @@ namespace Testing
                 AssertEx::IsZero( hook.blockAddress() );
             }
 
-            // No live detour remains, so the trampoline's arena stays mapped until the owning
-            // ProcessMemory reclaims it on teardown; the test must not free the slice itself (its
-            // base is the arena's, and ProcessMemory would then free it a second time).
+            // Disable() restored the prologue but Release() disowned the detour without dropping the arena
+            // liveness count (only Free() does), so ProcessMemory keeps the arena mapped at teardown; free it
+            // here. This single hook's block is the arena base, so releasing it drops the whole arena.
             AssertEx::AreEqual<DWORD>( MEM_COMMIT, StateAt( block ) );
+            VirtualFree( reinterpret_cast<LPVOID>(block), 0, MEM_RELEASE );
         }
 
         // A prologue shorter than the hook jump (a terminator or an undecodable byte reached before

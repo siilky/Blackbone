@@ -161,10 +161,13 @@ NTSTATUS RemoteLocalHook::SetHook( ptr_t address, asmjit::x86::Assembler& hook )
 	status = WriteCodeWithProtection( address, _ctx.hookJumpCodeSize, _ctx.hookJumpCode );
 	if (NT_SUCCESS( status ))
 	{
-		// Count the install only on the not-hooked -> hooked transition, so the arena liveness count
-		// stays balanced against Disable() even if SetHook() is issued twice.
-		if (!_hooked)
+		// Count the install once, on the first successful SetHook, and drop the count only in Free():
+		// restoring the prologue in Disable() does not eject a thread already inside the trampoline, so
+		// the arena must stay pinned until Free() (which the teardown issues only once quiescence holds).
+		if (!_counted) {
 			_process.memory().noteLocalHookInstalled();
+			_counted = true;
+		}
 		_hooked = true;
 	}
 
@@ -192,11 +195,11 @@ NTSTATUS RemoteLocalHook::Disable()
 	if (!NT_SUCCESS( status ))
 		return status;
 
-	// Reached only from the hooked state (early return above), so this is a real hooked -> restored
-	// transition: drop the arena liveness count. Release() deliberately does not, leaving the arena
-	// pinned, because it disowns a still-live detour instead of restoring the prologue.
+	// Restoring the prologue stops new entries but does not eject a thread already running the
+	// trampoline, so the arena is not yet safe to free: the liveness count is dropped by Free(), not
+	// here. A caller that restores prologues without proving no thread is still inside (a failed
+	// quiescence proof) thus leaves the count raised, and ProcessMemory leaves the arena mapped.
 	_hooked = false;
-	_process.memory().noteLocalHookRemoved();
 	return STATUS_SUCCESS;
 }
 
@@ -205,6 +208,14 @@ NTSTATUS RemoteLocalHook::Free()
 	// The trampoline is still live code (target prologue jumps into it) while hooked.
 	if (_hooked)
 		return STATUS_INVALID_DEVICE_STATE;
+
+	// Freeing is the point at which this detour stops needing its arena mapped: Disable() restored the
+	// prologue so nothing jumps in, and the caller has proven no thread is still inside the trampoline.
+	// Drop the liveness count here, not in Disable(), so a restore without that proof keeps it pinned.
+	if (_counted) {
+		_process.memory().noteLocalHookRemoved();
+		_counted = false;
+	}
 
 	// _hookData is a non-owning view into a shared ProcessMemory arena, so never VirtualFree it: the
 	// first slice shares the arena's base address and releasing it would drop the whole arena. Drop
@@ -221,8 +232,8 @@ void RemoteLocalHook::Release()
 {
 	// Detach from the trampoline without restoring the prologue, leaving the arena slice mapped in
 	// case the detour is still live. _hookData is a non-owning arena view, so dropping it frees
-	// nothing; and because this is not a hooked -> restored transition, the arena liveness count is
-	// left as is, keeping ProcessMemory from freeing an arena a live prologue may still jump into.
+	// nothing; and the liveness count is left raised (only Free() drops it), keeping ProcessMemory
+	// from freeing an arena a live prologue, or a thread still inside a trampoline, may use.
 	_hookData.Release();
 	_hookData = MemBlock();
 

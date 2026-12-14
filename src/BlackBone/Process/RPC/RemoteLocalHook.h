@@ -131,6 +131,7 @@ private:
 
     bool _prepared = false;
     bool _hooked = false;
+    bool _counted = false; // held in ProcessMemory's live-hook count from a successful SetHook() until Free()
 };
 
 }
