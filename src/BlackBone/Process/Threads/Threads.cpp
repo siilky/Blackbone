@@ -50,8 +50,14 @@ call_result_t<ThreadPtr> ProcessThreads::CreateNew( ptr_t threadProc, ptr_t arg,
 /// Gets all process threads
 /// </summary>
 /// <returns>Threads collection</returns>
-std::vector<ThreadPtr> ProcessThreads::getAll() const
+std::vector<ThreadPtr> ProcessThreads::getAll( bool* enumerationComplete ) const
 {
+    // Reports through enumerationComplete whether the returned list is the whole, current thread set. A
+    // snapshot failure, or an iteration that stops on an error rather than the end of the list, yields a
+    // partial (possibly empty) result; a caller that must freeze every thread cannot treat that as whole.
+    if (enumerationComplete)
+        *enumerationComplete = false;
+
     std::vector<ThreadPtr> result;
 
     // pid 0 means unattached here, but in the snapshot it is the System Idle Process
@@ -61,19 +67,23 @@ std::vector<ThreadPtr> ProcessThreads::getAll() const
     auto hThreadSnapshot = Handle( CreateToolhelp32Snapshot( TH32CS_SNAPTHREAD, 0 ) );
     if (!hThreadSnapshot)
         return result;
-   
+
     THREADENTRY32 tEntry = { 0 };
     tEntry.dwSize = sizeof( THREADENTRY32 );
 
-    // Iterate threads
-    for (BOOL success = Thread32First( hThreadSnapshot, &tEntry );
-        success != FALSE;
-        success = Thread32Next( hThreadSnapshot, &tEntry ))
+    // Iterate threads. Read the enumeration status the instant iteration stops, before constructing any
+    // Thread (whose OpenThread would overwrite the last error the ERROR_NO_MORE_FILES check depends on).
+    for (BOOL success = Thread32First( hThreadSnapshot, &tEntry ); ; success = Thread32Next( hThreadSnapshot, &tEntry ))
     {
-        if (tEntry.th32OwnerProcessID != _core.pid())
-            continue;
+        if (!success)
+        {
+            if (enumerationComplete)
+                *enumerationComplete = (GetLastError() == ERROR_NO_MORE_FILES);
+            break;
+        }
 
-        result.emplace_back( std::make_shared<Thread>( tEntry.th32ThreadID, &_core ) );
+        if (tEntry.th32OwnerProcessID == _core.pid())
+            result.emplace_back( std::make_shared<Thread>( tEntry.th32ThreadID, &_core ) );
     }
 
     return result;

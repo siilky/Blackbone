@@ -35,7 +35,7 @@ public:
     /// Gets all process threads
     /// </summary>
     /// <returns>Threads collection</returns>
-    BLACKBONE_API std::vector<ThreadPtr> getAll() const;
+    BLACKBONE_API std::vector<ThreadPtr> getAll( bool* enumerationComplete = nullptr ) const;
 
     /// <summary>
     /// Get main process thread
