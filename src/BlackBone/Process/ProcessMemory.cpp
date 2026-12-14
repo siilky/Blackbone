@@ -2,17 +2,44 @@
 #include "Process.h"
 #include "../Misc/Trace.hpp"
 
+#include <cstdint>
+
 namespace blackbone
 {
 
+namespace
+{
+    constexpr size_t kTrampolineArenaSize = 0x10000;   // one allocation granule per arena
+
+    // A near jmp reaches +/-2 GiB. Keep the whole arena within that of desired, with a small margin
+    // for the jmp's own length and the few displaced prologue bytes the return jump skips. A 32-bit
+    // target's rel32 wraps the 4 GiB space, so this can conservatively reject a reachable far arena
+    // there and reserve another; never a correctness loss, only a missed reuse.
+    bool arenaReaches( ptr_t base, size_t size, ptr_t desired )
+    {
+        const int64_t lo = static_cast<int64_t>(base) - static_cast<int64_t>(desired);
+        const int64_t hi = static_cast<int64_t>(base + size - 1) - static_cast<int64_t>(desired);
+        constexpr int64_t margin = 64;
+        return lo >= static_cast<int64_t>(INT32_MIN) + margin
+            && hi <= static_cast<int64_t>(INT32_MAX) - margin;
+    }
+}
+
 ProcessMemory::ProcessMemory( Process* process )
     : _process( process )
-    , _core( process->core() )  
+    , _core( process->core() )
 {
 }
 
 ProcessMemory::~ProcessMemory()
 {
+    // A non-zero live-hook count means at least one target prologue still jumps into arena memory;
+    // freeing the arenas would be a use-after-free in the target. Disown them so the reservations
+    // stay mapped (the target reclaims them on exit), mirroring RemoteLocalHook::Release. With no
+    // live detour the arenas own their reservations and free them normally on destruction.
+    if (_liveLocalHooks != 0)
+        for (auto& arena : _trampolineArenas)
+            arena.block.Release();
 }
 
 /// <summary>
@@ -43,6 +70,34 @@ call_result_t<MemBlock> ProcessMemory::Allocate( size_t size, DWORD protection /
 call_result_t<MemBlock> ProcessMemory::AllocateClosest( size_t size, DWORD protection /*= PAGE_EXECUTE_READWRITE*/, ptr_t desired /*= 0*/, bool own /*= true*/ )
 {
     return MemBlock::AllocateClosest( *this, size, desired, protection, own );
+}
+
+call_result_t<MemBlock> ProcessMemory::AllocateTrampoline( ptr_t desired, size_t size )
+{
+    const size_t slot = (size + 15) & ~static_cast<size_t>(15);
+
+    // Reuse an arena that both reaches desired and still has room: the common case for several hooks
+    // in one module, and the whole point of the arena - no address-space walk on this path.
+    for (auto& arena : _trampolineArenas)
+    {
+        if (arena.bump + slot <= arena.block.size() && arenaReaches( arena.block.ptr(), arena.block.size(), desired ))
+        {
+            MemBlock view( this, arena.block.ptr() + arena.bump, slot, PAGE_EXECUTE_READWRITE, false );
+            arena.bump += slot;
+            return view;
+        }
+    }
+
+    // None fit: reserve one arena near desired. This is the only address-space walk, run once per
+    // arena instead of once per trampoline, and it keeps AllocateClosest's WoW64 collision handling.
+    const size_t arenaSize = slot > kTrampolineArenaSize ? slot : kTrampolineArenaSize;
+    auto reserved = AllocateClosest( arenaSize, PAGE_EXECUTE_READWRITE, desired );
+    if (!reserved)
+        return reserved.status;
+
+    _trampolineArenas.push_back( { std::move( reserved.result() ), slot } );
+    const TrampolineArena& arena = _trampolineArenas.back();
+    return MemBlock( this, arena.block.ptr(), slot, PAGE_EXECUTE_READWRITE, false );
 }
 
 /// <summary>

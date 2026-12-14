@@ -45,6 +45,28 @@ public:
     BLACKBONE_API call_result_t<MemBlock> AllocateClosest( size_t size, DWORD protection = PAGE_EXECUTE_READWRITE, ptr_t desired = 0, bool own = true );
 
     /// <summary>
+    /// Allocate a small trampoline block within near-jump reach of a desired address, bump-allocated
+    /// from a shared per-process arena. Nearby requests reuse one reserved arena instead of each
+    /// walking the address space for a free region, so installing N trampolines near one module
+    /// probes the address space about once rather than N times.
+    /// The returned block is a non-owning view into the arena: it must not be freed individually (its
+    /// base may coincide with the arena's, so releasing it would drop the whole arena). The arena is
+    /// released only when this ProcessMemory is destroyed with no local hook still installed.
+    /// </summary>
+    /// <param name="desired">Address the trampoline must stay within +/-2 GiB of for a near jump.</param>
+    /// <param name="size">Required trampoline size in bytes.</param>
+    /// <returns>Non-owning block view, or an error status.</returns>
+    call_result_t<MemBlock> AllocateTrampoline( ptr_t desired, size_t size );
+
+    /// <summary>
+    /// Local-hook detour liveness, maintained by RemoteLocalHook on the transitions that install and
+    /// restore a detour. A non-zero count at teardown means a target prologue still jumps into arena
+    /// memory, so ~ProcessMemory must leave the arenas mapped instead of freeing them.
+    /// </summary>
+    void noteLocalHookInstalled() { ++_liveLocalHooks; }
+    void noteLocalHookRemoved()   { if (_liveLocalHooks) --_liveLocalHooks; }
+
+    /// <summary>
     /// Free memory
     /// </summary>
     /// <param name="pAddr">Memory address to release.</param>
@@ -222,9 +244,22 @@ private:
     ProcessMemory& operator =( const ProcessMemory& ) = delete;
 
 private:
+    // One reserved, committed arena that many nearby RemoteLocalHook trampolines are bump-allocated
+    // from. bump is the next free offset; handed-out slices are non-owning views, never reclaimed
+    // individually. block owns the reservation and frees it on destruction unless disowned first.
+    struct TrampolineArena
+    {
+        MemBlock block;
+        size_t   bump = 0;
+    };
+
+private:
     class Process* _process;    // Owning process object
     class ProcessCore& _core;   // Core routines
     MemProtectionCasting _casting = MemProtectionCasting::useDep;
+
+    std::vector<TrampolineArena> _trampolineArenas;  // Shared trampoline arenas (see AllocateTrampoline)
+    size_t _liveLocalHooks = 0;                      // Installed detours whose trampolines live in them
 
     // The deleter is bound in remote(), so code that only destroys ProcessMemory (~Process)
     // does not reference ~RemoteMemory and does not link the mapping, hook, and driver code

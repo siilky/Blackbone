@@ -2,6 +2,9 @@
 
 #include <BlackBone/Asm/AsmFactory.h>
 
+#include <memory>
+#include <vector>
+
 namespace Testing
 {
     namespace
@@ -168,6 +171,9 @@ namespace Testing
                 AssertEx::IsZero( hook.blockAddress() );
             }
 
+            // Release() disowned a still-live detour, so ProcessMemory keeps the arena mapped at
+            // teardown; free it here. This single hook's block is the arena base, so releasing it
+            // drops the whole arena.
             AssertEx::AreEqual<DWORD>( MEM_COMMIT, StateAt( block ) );
             VirtualFree( reinterpret_cast<LPVOID>(block), 0, MEM_RELEASE );
         }
@@ -190,8 +196,10 @@ namespace Testing
                 AssertEx::IsZero( hook.blockAddress() );
             }
 
+            // No live detour remains, so the trampoline's arena stays mapped until the owning
+            // ProcessMemory reclaims it on teardown; the test must not free the slice itself (its
+            // base is the arena's, and ProcessMemory would then free it a second time).
             AssertEx::AreEqual<DWORD>( MEM_COMMIT, StateAt( block ) );
-            VirtualFree( reinterpret_cast<LPVOID>(block), 0, MEM_RELEASE );
         }
 
         // A prologue shorter than the hook jump (a terminator or an undecodable byte reached before
@@ -265,6 +273,33 @@ namespace Testing
             }
 
             VirtualFree( base, 0, MEM_RELEASE );
+        }
+
+        // Several hooks whose targets share one module must draw their trampolines from a single
+        // reserved arena. If each still reserved its own granule, the blocks would span N * 64 KiB;
+        // packed into one arena they fit a single 64 KiB window.
+        TEST_METHOD( NearbyHooksShareOneArena )
+        {
+            constexpr int N = 7;
+            constexpr ptrdiff_t stride = 0x40;
+
+            CodeBuffer region( kReturn0x1234, sizeof( kReturn0x1234 ) );
+            for (int i = 1; i < N; i++)
+                memcpy( region.ptr() + i * stride, kReturn0x1234, sizeof( kReturn0x1234 ) );
+
+            std::vector<std::unique_ptr<RemoteLocalHook>> hooks;
+            ptr_t lo = ~ptr_t( 0 ), hi = 0;
+            for (int i = 0; i < N; i++)
+            {
+                auto hook = std::make_unique<RemoteLocalHook>( _proc );
+                AssertEx::NtSuccess( hook->PrepareHook( region.addr() + i * stride, sizeof( kReturn0x1234 ) ) );
+
+                lo = min( lo, hook->blockAddress() );
+                hi = max( hi, hook->blockAddress() + hook->blockSize() );
+                hooks.push_back( std::move( hook ) );
+            }
+
+            AssertEx::IsTrue( hi - lo <= 0x10000, L"trampolines were not packed into one arena" );
         }
 
     private:

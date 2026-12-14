@@ -22,27 +22,27 @@ RemoteLocalHook::RemoteLocalHook( class Process& process )
 
 RemoteLocalHook::~RemoteLocalHook()
 {
-	// Free() and Release() both leave _hookData invalid; after either, destruction is a no-op and
-	// never touches the (possibly disowned) target process.
+	// Free() and Release() both leave _hookData invalid; after either, destruction is a no-op.
 	if (!_hookData.valid())
 		return;
 
-	// If teardown fails while the detour is still installed, disown the block instead of letting
-	// MemBlock free it: freeing a trampoline the live prologue still jumps into is a use-after-free.
+	// Restore the prologue and drop the arena view. If restoring fails the detour is still live in the
+	// target, so Release() only drops the view and leaves the arena liveness count untouched, keeping
+	// ProcessMemory from freeing a trampoline the live prologue still jumps into.
 	if (!NT_SUCCESS( Restore() ))
 		Release();
 }
 
 NTSTATUS RemoteLocalHook::AllocateMem( ptr_t address, size_t hookCodeSize )
 {
-	auto pagesize = _process.core().native()->pageSize();
-    auto size = Align( hookCodeSize + THUNK_MAX_SIZE, pagesize );
+    // No page rounding: the trampoline block is a tightly packed arena slice, not a whole page.
+    auto size = hookCodeSize + THUNK_MAX_SIZE;
 
-    auto allocation = _process.memory().AllocateClosest( size, PAGE_EXECUTE_READWRITE, address );
+    auto allocation = _process.memory().AllocateTrampoline( address, size );
     if (!allocation)
         return allocation.status;
 
-    _hookData   = std::move( allocation.result() );
+    _hookData = std::move( allocation.result() );
     return allocation.status;
 }
 
@@ -67,8 +67,9 @@ size_t RemoteLocalHook::GetDisplacedOriginalCode( uint8_t* code )
 
 NTSTATUS RemoteLocalHook::PrepareHook( ptr_t address, size_t maxHookSize )
 {
-	// Invalidate any prior preparation first: every failure path below frees _hookData, and a
-	// stale _prepared would let SetHook() skip re-preparation and publish a jump into freed memory.
+	// Invalidate any prior preparation first: every failure path below drops _hookData, and a
+	// stale _prepared would let SetHook() skip re-preparation and publish a jump through a dropped
+	// trampoline view.
 	_prepared = false;
 
 	_ctx.address = address;
@@ -84,14 +85,16 @@ NTSTATUS RemoteLocalHook::PrepareHook( ptr_t address, size_t maxHookSize )
     _ctx.hookJumpCodeSize = GenerateJump( _ctx.hookJumpCode, _hookData.ptr(), address, x64 );
     if (_ctx.hookJumpCodeSize == 0)
     {
-		_hookData.Free();
+		// _hookData is a non-owning view into a shared arena: drop it without freeing. Its base may
+		// coincide with the arena's own, so a release would drop the whole arena; the unused slice
+		// is reclaimed when the arena is.
 		_hookData = MemBlock();
 		return STATUS_UNSUCCESSFUL;
     }
 
     status = CopyOldCode( x64 );
     if (!NT_SUCCESS( status )) {
-    	_hookData.Free();
+    	// Non-owning arena view: drop it without freeing (see above).
     	_hookData = MemBlock();
 		return status;
     }
@@ -157,7 +160,13 @@ NTSTATUS RemoteLocalHook::SetHook( ptr_t address, asmjit::x86::Assembler& hook )
 
 	status = WriteCodeWithProtection( address, _ctx.hookJumpCodeSize, _ctx.hookJumpCode );
 	if (NT_SUCCESS( status ))
+	{
+		// Count the install only on the not-hooked -> hooked transition, so the arena liveness count
+		// stays balanced against Disable() even if SetHook() is issued twice.
+		if (!_hooked)
+			_process.memory().noteLocalHookInstalled();
 		_hooked = true;
+	}
 
 	return status;
 }
@@ -183,7 +192,11 @@ NTSTATUS RemoteLocalHook::Disable()
 	if (!NT_SUCCESS( status ))
 		return status;
 
+	// Reached only from the hooked state (early return above), so this is a real hooked -> restored
+	// transition: drop the arena liveness count. Release() deliberately does not, leaving the arena
+	// pinned, because it disowns a still-live detour instead of restoring the prologue.
 	_hooked = false;
+	_process.memory().noteLocalHookRemoved();
 	return STATUS_SUCCESS;
 }
 
@@ -193,17 +206,11 @@ NTSTATUS RemoteLocalHook::Free()
 	if (_hooked)
 		return STATUS_INVALID_DEVICE_STATE;
 
-	if (_hookData.valid())
-	{
-		// On a failed release keep the block owned and the preparation intact: resetting _hookData
-		// would drop the remote pointer while MemBlock's destructor still retries the release, so the
-		// status returned here could disagree with the eventual outcome. The caller still owns the block.
-		NTSTATUS status = _hookData.Free();
-		if (!NT_SUCCESS( status ))
-			return status;
-
-		_hookData = MemBlock();
-	}
+	// _hookData is a non-owning view into a shared ProcessMemory arena, so never VirtualFree it: the
+	// first slice shares the arena's base address and releasing it would drop the whole arena. Drop
+	// the view; the slice is reclaimed wholesale when the arena is (at ProcessMemory teardown, once
+	// no detour is still installed).
+	_hookData = MemBlock();
 
 	_prepared = false;
 	_ctx = HookCtx{};
@@ -212,9 +219,10 @@ NTSTATUS RemoteLocalHook::Free()
 
 void RemoteLocalHook::Release()
 {
-	// Disown the remote block: drop ownership so the shared impl's destructor won't free it,
-	// then detach our reference. Target memory and remote pages are left exactly as they are,
-	// whether the detour is still installed or already Disable()d.
+	// Detach from the trampoline without restoring the prologue, leaving the arena slice mapped in
+	// case the detour is still live. _hookData is a non-owning arena view, so dropping it frees
+	// nothing; and because this is not a hooked -> restored transition, the arena liveness count is
+	// left as is, keeping ProcessMemory from freeing an arena a live prologue may still jump into.
 	_hookData.Release();
 	_hookData = MemBlock();
 
